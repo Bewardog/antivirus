@@ -57,6 +57,21 @@ class BundledRules(Base):
         self.assertEqual(v.severity, "none")
 
 
+class OwnFiles(Base):
+    def test_sentinels_own_rules_and_tests_are_skipped_with_reason(self):
+        """Gemini (#14): scanning Sentinel's folder flagged its own rules/tests."""
+        s = self.scanner()
+        for f in (BUNDLED / "core.yar", ROOT / "tests" / "helpers.py"):
+            with self.subTest(file=f.name):
+                v = s.scan_path(f)
+                self.assertEqual(v.verdict, "SKIPPED")
+                self.assertIn("Sentinel's own files", v.reasons[0])
+
+    def test_other_files_with_same_content_are_still_scanned(self):
+        copy = self.write("helpers_copy.py", (ROOT / "tests" / "helpers.py").read_bytes())
+        self.assertIn(self.scanner().scan_path(copy).verdict, ("SUSPICIOUS", "INCONCLUSIVE", "LIKELY_MALICIOUS"))
+
+
 class ImportedRuleProvenance(Base):
     """Issue #5: an imported rule's own confidence claim isn't trusted."""
 

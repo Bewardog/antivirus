@@ -48,6 +48,22 @@ from .model import MalwareModel
 from .signatures import SignatureEngine, load_hashes
 
 MAX_SIZE = 200 * 1024 * 1024
+PACKAGE_DIR = pathlib.Path(__file__).resolve().parent
+PROJECT_DIR = PACKAGE_DIR.parent
+
+
+def own_file(p: pathlib.Path) -> bool:
+    """Sentinel's own code, rules and tests contain the very patterns it looks for (issue #14).
+    They're reported as SKIPPED with that reason, never as clean."""
+    try:
+        rp = p.resolve()
+    except OSError:
+        return False
+    roots = [PACKAGE_DIR]
+    if (PROJECT_DIR / "pyproject.toml").is_file() and "sentinel-av" in (PROJECT_DIR / "pyproject.toml").read_text(
+            encoding="utf-8", errors="ignore"):
+        roots.append(PROJECT_DIR / "tests")
+    return any(rp == r or r in rp.parents for r in roots)
 CLASS_CAP = 2
 BROWSER_ENGINE_SIZE = 50 * 1024 * 1024
 
@@ -396,6 +412,10 @@ class Scanner:
     def scan_path(self, p: pathlib.Path, cloud: dict | None = None,
                   context: list[str] | None = None, verify_signature: bool | None = None) -> Verdict:
         try:
+            if own_file(p):
+                return Verdict(str(p), "", "SKIPPED", completeness="not analysed",
+                               reasons=["not analysed: this is one of Sentinel's own files (its rules and tests "
+                                        "contain the patterns it detects)"])
             size = p.stat().st_size
             if size > MAX_SIZE:
                 return Verdict(str(p), "", "SKIPPED", completeness="not analysed",

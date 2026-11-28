@@ -1,57 +1,91 @@
 """Sentinel desktop app (tkinter). Layout and safety ideas from ThreatLens.
 
-Scan a file, a folder, or run a Quick Scan (running programs + auto-start
-entries + Downloads/Desktop/Temp). Click a result to see the evidence, then:
-explain it with the local AI, look up its hash on VirusTotal (asks first),
-mark it as a false positive, quarantine it (asks first, can be restored), or
-save a report. Nothing is ever executed or permanently deleted.
+Scan a file, a folder, or run a Quick Scan (running programs + auto-start entries +
+Downloads/Desktop/Temp). Click a result to see the evidence, then: explain it with the
+local AI, look up its hash on VirusTotal (asks first), mark it as a false positive
+(reversible), quarantine it (asks first, restorable) or save a report.
+Nothing is ever executed or permanently deleted.
+
+0.5 (issue #12): results are kept as an ordered list of records and the table is rebuilt
+from it, so a single-file result is always shown, the "show clean files" filter can be
+toggled back and forth without losing rows, and replacing a row (after a VirusTotal
+lookup) keeps its source and context. Buttons follow busy/canceled/completed state, the
+details pane scrolls, and exported reports include scan status, engine health and coverage.
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import pathlib
 import queue
 import threading
 import tkinter as tk
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, field
 from tkinter import ttk, filedialog, messagebox
 
-from . import llm, cloud
+from . import allowlist, cloud, llm
 from .cli import HOME, _iter_files
-from . import allowlist
 from .identity import StaleVerdict, verify as verify_identity
 from .quarantine import quarantine, list_items, restore, QuarantineError
-from .scanner import Scanner, SEVERITY, FLAGGED, QUARANTINABLE
+from .scanner import Scanner, SEVERITY, FLAGGED, QUARANTINABLE, CLEAN_LOOKING
 
-TAG_COLORS = {"CONFIRMED_MALWARE": "#ffb3b3", "LIKELY_MALICIOUS": "#ffc9c9", "SUSPICIOUS": "#ffe7a8",
-              "POSSIBLE_FALSE_POSITIVE": "#cdeefd", "INCONCLUSIVE": "#fff3cc", "ERROR": "#e8d4f5",
-              "SKIPPED": "#e8d4f5", "NO_THREATS_DETECTED": "#ffffff", "LIKELY_LEGITIMATE": "#dff5df"}
+TAG_COLORS = {"CONFIRMED_MALWARE": "#ffb3b3", "USER_BLOCKED": "#ffb3b3", "LIKELY_MALICIOUS": "#ffc9c9",
+              "SUSPICIOUS": "#ffe7a8", "TEST_FILE": "#d9ecff", "POSSIBLE_FALSE_POSITIVE": "#cdeefd",
+              "INCONCLUSIVE": "#fff3cc", "ERROR": "#e8d4f5", "SKIPPED": "#e8d4f5", "NOT_SCANNED": "#eeeeee",
+              "NO_THREATS_DETECTED": "#ffffff", "LIKELY_LEGITIMATE": "#dff5df", "ALLOWED_BY_USER": "#e7f7e7",
+              "QUARANTINED": "#dddddd"}
 PLAIN = {
-    "CONFIRMED_MALWARE": "Known malware. Quarantine recommended.",
-    "LIKELY_MALICIOUS": "Strong evidence of malicious behaviour from several independent checks.",
+    "CONFIRMED_MALWARE": "Confirmed by a validated high-confidence rule. Quarantine recommended.",
+    "USER_BLOCKED": "On YOUR blocklist (your decision, not an independent detection).",
+    "LIKELY_MALICIOUS": "Strong evidence from at least two independent kinds of checks.",
     "SUSPICIOUS": "Concerning evidence; review before trusting this file.",
-    "POSSIBLE_FALSE_POSITIVE": "Trusted/signed file with weak evidence against it; probably fine, but review.",
-    "INCONCLUSIVE": "A small amount of evidence; not enough to decide.",
-    "NO_THREATS_DETECTED": "Nothing found. This is not proof the file is safe.",
-    "LIKELY_LEGITIMATE": "Nothing found, and there's independent evidence it's legitimate.",
+    "TEST_FILE": "The EICAR antivirus test file. Harmless; used to check that scanners work.",
+    "POSSIBLE_FALSE_POSITIVE": "Signed by a trusted publisher, with only weak evidence against it. Probably fine; review.",
+    "INCONCLUSIVE": "A small amount of evidence, or a damaged file; not enough to decide.",
+    "NO_THREATS_DETECTED": "Nothing found. This is NOT proof the file is safe.",
+    "LIKELY_LEGITIMATE": "Nothing found, and it's validly signed by a trusted publisher.",
+    "ALLOWED_BY_USER": "You marked this exact file as safe, and no new evidence has appeared since.",
     "SKIPPED": "This file wasn't analysed.", "ERROR": "The scan failed for this file.",
+    "NOT_SCANNED": "This entry couldn't be scanned (see details).",
 }
+
+
+@dataclass
+class Record:
+    """One row: a scan result or a 'not scanned' note. Survives filtering and replacement."""
+    where: str
+    verdict: object = None            # sentinel.scanner.Verdict
+    note: str = ""
+    target: str = ""
+    always_show: bool = False         # e.g. the result of a single-file scan
+    quarantined: bool = False
+    extra: dict = field(default_factory=dict)   # "ai", "cloud"
+
+    @property
+    def status(self) -> str:
+        if self.quarantined:
+            return "QUARANTINED"
+        return self.verdict.verdict if self.verdict is not None else "NOT_SCANNED"
+
+    def visible(self, show_clean: bool) -> bool:
+        return self.always_show or show_clean or self.status not in CLEAN_LOOKING
 
 
 class App:
     def __init__(self, root: tk.Tk):
         self.root = root
-        root.title("Sentinel | static malware scanner"); root.geometry("1100x720"); root.minsize(900, 560)
-        self.results: dict[str, object] = {}   # tree item id -> Verdict
-        self.extra: dict[str, dict] = {}        # sha -> {"ai":..., "cloud":...}
+        root.title("Sentinel | static malware scanner"); root.geometry("1150x760"); root.minsize(900, 560)
+        self.records: list[Record] = []
+        self.row_of: dict[str, Record] = {}            # tree iid -> record
         self.q: queue.Queue = queue.Queue()
         self.busy = False
         self.cancel = threading.Event()
         self.scanner: Scanner | None = None
-        self.notes: dict[str, str] = {}
         self.contexts: dict[str, list] = {}
         self.sweep_coverage: dict[str, str] = {}
+        self.scan_status = "no scan yet"
+        self.scan_kind = ""
 
         top = ttk.Frame(root, padding=(14, 10)); top.pack(fill="x")
         ttk.Label(top, text="Sentinel", font=("Segoe UI", 22, "bold")).pack(side="left")
@@ -65,6 +99,7 @@ class App:
         self.stop_btn = ttk.Button(bar, text="Stop", command=self.cancel.set, state="disabled")
         self.stop_btn.pack(side="left", padx=(0, 18))
         ttk.Button(bar, text="Quarantine manager", command=self.quarantine_manager).pack(side="right")
+        ttk.Button(bar, text="Allowlist", command=self.allowlist_manager).pack(side="right", padx=(0, 6))
 
         cfg = ttk.Frame(root, padding=(14, 8)); cfg.pack(fill="x")
         ttk.Label(cfg, text="AI model (Ollama):").pack(side="left")
@@ -77,16 +112,20 @@ class App:
         if os.environ.get("VT_API_KEY"):
             self.vtkey.insert(0, os.environ["VT_API_KEY"])
         self.show_clean = tk.BooleanVar(value=False)
-        ttk.Checkbutton(cfg, text="show clean files", variable=self.show_clean).pack(side="right")
+        ttk.Checkbutton(cfg, text="show clean files", variable=self.show_clean, command=self.rebuild).pack(side="right")
 
         self.status = tk.StringVar(value="Ready.")
         ttk.Label(root, textvariable=self.status, padding=(14, 0)).pack(fill="x")
+        self.engines = tk.StringVar(value="")
+        ttk.Label(root, textvariable=self.engines, padding=(14, 0), foreground="#555555").pack(fill="x")
         self.progress = ttk.Progressbar(root, mode="indeterminate"); self.progress.pack(fill="x", padx=14, pady=4)
 
         pane = ttk.PanedWindow(root, orient="vertical"); pane.pack(fill="both", expand=True, padx=14, pady=(0, 6))
         tf = ttk.Frame(pane); pane.add(tf, weight=3)
-        self.tree = ttk.Treeview(tf, columns=("verdict", "score", "where", "path"), show="headings", selectmode="browse")
-        for col, w, txt in (("verdict", 190, "Verdict"), ("score", 55, "Score"), ("where", 170, "Found in"), ("path", 600, "File")):
+        cols = (("verdict", 190, "Verdict"), ("strength", 85, "Evidence"), ("coverage", 85, "Scan"),
+                ("where", 200, "Found in"), ("path", 560, "File"))
+        self.tree = ttk.Treeview(tf, columns=[c[0] for c in cols], show="headings", selectmode="browse")
+        for col, w, txt in cols:
             self.tree.heading(col, text=txt); self.tree.column(col, width=w, stretch=(col == "path"))
         for v, c in TAG_COLORS.items():
             self.tree.tag_configure(v, background=c)
@@ -102,9 +141,12 @@ class App:
                                ("quar", "Quarantine", self.do_quarantine), ("save", "Save report", self.save_report)):
             b = ttk.Button(acts, text=text, command=cmd, state="disabled"); b.pack(side="left", padx=(0, 6))
             self.act_buttons[key] = b
-        self.detail = tk.Text(df, wrap="word", font=("Consolas", 10), height=12, state="disabled")
-        self.detail.pack(fill="both", expand=True)
+        dwrap = ttk.Frame(df); dwrap.pack(fill="both", expand=True)
+        self.detail = tk.Text(dwrap, wrap="word", font=("Consolas", 10), height=12, state="disabled")
+        dsb = ttk.Scrollbar(dwrap, command=self.detail.yview); self.detail.configure(yscrollcommand=dsb.set)
+        dsb.pack(side="right", fill="y"); self.detail.pack(side="left", fill="both", expand=True)
         self.root.after(100, self.poll)
+        self.refresh_engines()
 
     # ------------------------------------------------------------ plumbing
     def get_scanner(self) -> Scanner:
@@ -112,84 +154,118 @@ class App:
             self.scanner = Scanner(HOME, quiet_rules=True)
         return self.scanner
 
-    def run_bg(self, label, fn):
+    def refresh_engines(self):
+        try:
+            h = self.get_scanner().engine_health()
+            self.engines.set("Engines: " + " | ".join(f"{k}: {v.split(':')[0].split('(')[0].strip()}"
+                                                       for k, v in h.items()))
+        except Exception as e:                      # never block the window on this
+            self.engines.set(f"Engines: couldn't load ({type(e).__name__})")
+
+    def run_bg(self, label, fn, scan: str = ""):
         if self.busy:
             return
         self.busy = True; self.cancel.clear(); self.status.set(label)
-        self.progress.start(12); self.stop_btn.configure(state="normal")
-        for b in self.scan_buttons:
-            b.configure(state="disabled")
+        if scan:
+            self.scan_kind, self.scan_status = scan, "running"
+        self.progress.start(12); self.stop_btn.configure(state="normal" if scan else "disabled")
+        self.update_buttons()
 
         def worker():
             try:
                 fn()
-                self.q.put(("done", "Finished."))
+                if scan:
+                    self.q.put(("done", "canceled" if self.cancel.is_set() else "completed"))
+                else:
+                    self.q.put(("done", None))
             except Exception as e:
-                self.q.put(("done", f"Failed: {type(e).__name__}: {e}"))
+                self.q.put(("done", f"failed: {type(e).__name__}: {e}"))
         threading.Thread(target=worker, daemon=True).start()
 
     def poll(self):
         try:
             while True:
                 kind, payload = self.q.get_nowait()
-                if kind == "result":
-                    self.add_result(*payload)
+                if kind == "record":
+                    self.add_record(payload)
                 elif kind == "status":
                     self.status.set(payload)
                 elif kind == "refresh":
                     self.show_detail()
-                elif kind == "note":
-                    where, note, what = payload
-                    iid = self.tree.insert("", "end", values=("NOT SCANNED", "", where, what), tags=("INCONCLUSIVE",))
-                    self.notes[iid] = note
                 elif kind == "error":
                     messagebox.showerror(*payload)
                 elif kind == "quarantined":
-                    if payload and self.tree.exists(payload):
-                        vals = self.tree.item(payload)["values"]
-                        self.tree.item(payload, values=("QUARANTINED", *vals[1:]))
+                    payload.quarantined = True
+                    self.rebuild(keep=payload)
                     self.status.set("Quarantined. Restore it from the Quarantine manager if needed.")
                 elif kind == "replace":
-                    old, new = payload
-                    for iid, cur in list(self.results.items()):
-                        if cur is old and self.tree.exists(iid):
-                            self.results[iid] = new
-                            where = self.tree.item(iid)["values"][2]
-                            self.tree.item(iid, values=(new.verdict.replace("_", " "), new.score, where, new.path),
-                                           tags=(new.verdict,))
+                    rec, new = payload
+                    rec.verdict = new
+                    self.rebuild(keep=rec)
                 elif kind == "done":
                     self.busy = False; self.progress.stop(); self.stop_btn.configure(state="disabled")
-                    for b in self.scan_buttons:
-                        b.configure(state="normal")
-                    self.status.set(payload + "  " + self.summary())
+                    if payload is not None:
+                        self.scan_status = payload
+                        prefix = {"completed": "Finished.", "canceled": "Canceled: PARTIAL results shown."}.get(
+                            payload, f"Scan {payload}.")
+                        self.status.set(prefix + "  " + self.summary())
+                    self.update_buttons()
         except queue.Empty:
             pass
         self.root.after(100, self.poll)
 
+    def update_buttons(self):
+        for b in self.scan_buttons:
+            b.configure(state="disabled" if self.busy else "normal")
+        self.show_detail()
+
     def summary(self):
         counts = {}
-        for v in self.results.values():
-            counts[v.verdict] = counts.get(v.verdict, 0) + 1
-        return " | ".join(f"{k.replace('_', ' ').title()}: {counts[k]}" for k in SEVERITY if k in counts)
+        for r in self.records:
+            counts[r.status] = counts.get(r.status, 0) + 1
+        order = SEVERITY + ["NOT_SCANNED", "QUARANTINED"]
+        return " | ".join(f"{k.replace('_', ' ').title()}: {counts[k]}" for k in order if k in counts)
 
-    def add_result(self, v, where):
-        if v.verdict in ("NO_THREATS_DETECTED", "LIKELY_LEGITIMATE") and not self.show_clean.get():
-            self.results[f"hidden{len(self.results)}"] = v
-            return
-        iid = self.tree.insert("", "end", values=(v.verdict.replace("_", " "), v.score, where, v.path), tags=(v.verdict,))
-        self.results[iid] = v
-        if v.verdict in FLAGGED and len(self.tree.selection()) == 0:
-            self.tree.selection_set(iid)
+    # ------------------------------------------------------------ table
+    def _row_values(self, r: Record):
+        v = r.verdict
+        return (r.status.replace("_", " "), v.strength if v else "", v.completeness if v else "",
+                r.where, v.path if v else r.target)
+
+    def add_record(self, r: Record):
+        self.records.append(r)
+        if r.visible(self.show_clean.get()):
+            iid = self.tree.insert("", "end", values=self._row_values(r), tags=(r.status,))
+            self.row_of[iid] = r
+            if (r.always_show or r.status in FLAGGED) and not self.tree.selection():
+                self.tree.selection_set(iid)
+
+    def rebuild(self, keep: Record | None = None):
+        """Rebuild the table from the records (filter toggles, replacements)."""
+        sel = self.selected_record()
+        keep = keep or sel
+        self.tree.delete(*self.tree.get_children()); self.row_of.clear()
+        show = self.show_clean.get()
+        for r in self.records:
+            if r.visible(show) or r is keep:
+                iid = self.tree.insert("", "end", values=self._row_values(r), tags=(r.status,))
+                self.row_of[iid] = r
+                if r is keep:
+                    self.tree.selection_set(iid)
+        self.show_detail()
 
     def clear(self):
-        self.tree.delete(*self.tree.get_children()); self.results.clear(); self.set_detail("")
+        self.records.clear(); self.row_of.clear(); self.contexts = {}; self.sweep_coverage = {}
+        self.tree.delete(*self.tree.get_children()); self.set_detail("")
 
     # ------------------------------------------------------------ scans
     def scan_file(self):
         p = filedialog.askopenfilename()
         if p:
             self.clear()
-            self.run_bg("Scanning file...", lambda: self.q.put(("result", (self.get_scanner().scan_path(pathlib.Path(p)), "chosen file"))))
+            self.run_bg("Scanning file...", lambda: self.q.put(("record", Record(
+                "chosen file", self.get_scanner().scan_path(pathlib.Path(p), verify_signature=True),
+                always_show=True))), scan="file")
 
     def scan_folder(self):
         d = filedialog.askdirectory()
@@ -203,15 +279,14 @@ class App:
             s = self.get_scanner()
             for n, f in enumerate(_iter_files([d], exe_only), 1):
                 if self.cancel.is_set():
-                    self.q.put(("status", "Stopped.")); return
+                    return
                 if n % 20 == 0:
                     self.q.put(("status", f"Scanning... {n} files"))
-                self.q.put(("result", (s.scan_path(f), "folder")))
-        self.run_bg("Scanning folder...", job)
+                self.q.put(("record", Record("folder", s.scan_path(f))))
+        self.run_bg("Scanning folder...", job, scan="folder")
 
     def quick_scan(self):
         self.clear()
-        self.contexts = {}
 
         def job():
             from .sweep import sweep, context_for
@@ -221,9 +296,9 @@ class App:
             def on_entry(e):
                 if e.verdict is not None:
                     self.contexts[e.verdict.path] = context_for(e)
-                    self.q.put(("result", (e.verdict, e.label[:60])))
+                    self.q.put(("record", Record(e.label[:80], e.verdict)))
                 else:
-                    self.q.put(("note", (e.label[:60], e.note, str(e.target.path or e.target.text))))
+                    self.q.put(("record", Record(e.label[:80], None, e.note, str(e.target.path or e.target.text))))
             rep = sweep(s, log=lambda m: self.q.put(("status", m.strip())), on_entry=on_entry, cancel=self.cancel)
             self.sweep_coverage = rep.collectors
             if rep.canceled:
@@ -235,70 +310,78 @@ class App:
                     for f in _iter_files([d], exe_only=True):
                         if self.cancel.is_set():
                             return
-                        self.q.put(("result", (s.scan_path(f), d.name)))
-        self.run_bg("Quick scan...", job)
+                        self.q.put(("record", Record(d.name, s.scan_path(f))))
+        self.run_bg("Quick scan...", job, scan="quick")
 
     def context_for(self, v):
-        return getattr(self, "contexts", {}).get(v.path)
+        return self.contexts.get(v.path)
 
     # ------------------------------------------------------------ detail + actions
-    def selected(self):
+    def selected_record(self) -> Record | None:
         sel = self.tree.selection()
-        return self.results.get(sel[0]) if sel else None
+        return self.row_of.get(sel[0]) if sel else None
+
+    def selected(self):
+        r = self.selected_record()
+        return r.verdict if r else None
 
     def set_detail(self, text):
         self.detail.configure(state="normal"); self.detail.delete("1.0", "end")
         self.detail.insert("end", text); self.detail.configure(state="disabled")
 
     def show_detail(self):
-        sel = self.tree.selection()
-        if sel and sel[0] in self.notes:
-            for b in self.act_buttons.values():
-                b.configure(state="disabled")
-            self.set_detail("NOT SCANNED\n\n" + self.notes[sel[0]]); return
-        v = self.selected()
+        r = self.selected_record()
+        v = r.verdict if r else None
+        usable = v is not None and bool(v.sha256) and not r.quarantined and not self.busy
         for k, b in self.act_buttons.items():
-            ok = v is not None and bool(v.sha256)
-            if k == "quar":
-                ok = ok and v.verdict in QUARANTINABLE
+            ok = usable and (k != "quar" or v.verdict in QUARANTINABLE)
+            if k == "save":
+                ok = bool(self.records) and not self.busy
             b.configure(state="normal" if ok else "disabled")
-        if v is None:
+        if r is None:
             self.set_detail(""); return
-        lines = [f"{v.verdict.replace('_', ' ')}: {PLAIN.get(v.verdict, '')}", f"File:   {v.path}",
-                 f"SHA-256: {v.sha256}", f"Score {v.score} from layers: {', '.join(v.layers) or 'none'}"
+        if v is None:
+            self.set_detail(f"NOT SCANNED\n\nFound in: {r.where}\nTarget: {r.target}\n\n{r.note}"); return
+        lines = [f"{r.status.replace('_', ' ')}: {PLAIN.get(r.status, '')}",
+                 f"Evidence strength: {v.strength}   Potential severity if real: {v.severity}   "
+                 f"Scan coverage: {v.completeness}",
+                 f"File:    {v.path}", f"SHA-256: {v.sha256}",
+                 f"Score {v.score}; independent kinds of evidence: {', '.join(v.layers) or 'none'}"
                  + (f"   ML score: {v.ml_score}" if v.ml_score is not None else ""), "", "Evidence:"]
-        lines += [f"  - {r}" for r in v.reasons] or ["  (none)"]
-        ex = self.extra.get(v.sha256, {})
-        if "cloud" in ex:
-            lines += ["", "VirusTotal:", "  " + json.dumps(ex["cloud"])]
-        if "ai" in ex:
-            lines += ["", llm.format_explanation(ex["ai"], indent="  ", gui=True),
+        lines += [f"  - {x}" for x in v.reasons] or ["  (none)"]
+        if v.coverage:
+            lines += ["", "Coverage:"] + [f"  {k}: {s}" for k, s in v.coverage.items()]
+        if "cloud" in r.extra:
+            lines += ["", "VirusTotal:", "  " + json.dumps(r.extra["cloud"])]
+        if "ai" in r.extra:
+            lines += ["", llm.format_explanation(r.extra["ai"], indent="  ", gui=True),
                       "  (AI output is advisory and can be wrong. It never changes the verdict.)"]
         self.set_detail("\n".join(lines))
 
     def explain(self):
-        v = self.selected()
-        if not v:
+        r = self.selected_record()
+        if not r or not r.verdict:
             return
         model = self.model.get().strip() or llm.DEFAULT_MODEL
         think = self.think.get()
 
         def job():
             self.q.put(("status", f"Asking {model}... (first run loads the model, can take a minute)"))
-            self.extra.setdefault(v.sha256, {})["ai"] = llm.explain(v, model=model, think=think)
+            r.extra["ai"] = llm.explain(r.verdict, model=model, think=think)
             self.q.put(("refresh", None))
         self.run_bg("Requesting AI explanation...", job)
 
     def vt_lookup(self):
-        v = self.selected()
+        r = self.selected_record()
         key = self.vtkey.get().strip()
-        if not v:
+        if not r or not r.verdict:
             return
         if not key:
             messagebox.showinfo("VirusTotal", "Enter a VirusTotal API key first (free account at virustotal.com)."); return
         if not messagebox.askyesno("VirusTotal lookup", "Send this file's SHA-256 hash to VirusTotal?\n\n"
                                    "The file itself and its path are NOT sent, but the hash can identify a known file."):
             return
+        v = r.verdict
 
         def job():
             try:
@@ -306,12 +389,10 @@ class App:
             except StaleVerdict as e:
                 self.q.put(("error", ("File changed", str(e)))); return
             res = cloud.lookup(v.sha256, key)
-            self.extra.setdefault(v.sha256, {})["cloud"] = res
-            if "malicious" in res:  # re-score; the scanner ignores it if the bytes no longer match
-                nv = self.get_scanner().scan_path(pathlib.Path(v.path), cloud=res,
-                                                  context=self.context_for(v))
-                self.extra[nv.sha256] = self.extra[v.sha256]
-                self.q.put(("replace", (v, nv)))
+            r.extra["cloud"] = res
+            if "malicious" in res:  # re-score keeping the original context; ignored if the bytes changed
+                nv = self.get_scanner().scan_path(pathlib.Path(v.path), cloud=res, context=self.context_for(v))
+                self.q.put(("replace", (r, nv)))
             self.q.put(("refresh", None))
         self.run_bg("Looking up hash on VirusTotal...", job)
 
@@ -321,7 +402,7 @@ class App:
                 "Mark as false positive",
                 f"Add this exact file to your allowlist?\n\n{v.path}\n\nOnly do this if you're sure it's "
                 "legitimate. The evidence it has now will be accepted; if NEW evidence appears later it will "
-                "be flagged again. Confirmed malware is never suppressed. You can undo this any time."):
+                "be flagged again. Confirmed malware is never suppressed. You can undo this in 'Allowlist'."):
             return
         try:
             verify_identity(v)              # allow exactly what was scanned (#2)
@@ -332,35 +413,45 @@ class App:
         self.status.set("Added to allowlist. Re-scan to see the updated verdict.")
 
     def do_quarantine(self):
-        v = self.selected()
-        if not v or not messagebox.askyesno("Quarantine", f"Move this file into quarantine?\n\n{v.path}\n\n"
-                                            "It can be restored later from the Quarantine manager."):
+        r = self.selected_record()
+        if not r or not r.verdict or not messagebox.askyesno(
+                "Quarantine", f"Move this file into quarantine?\n\n{r.verdict.path}\n\n"
+                              "It can be restored later from the Quarantine manager."):
             return
-        sel = self.tree.selection()
 
         def job():                          # in the background so large files don't freeze the window
             try:
-                quarantine(pathlib.Path(v.path), v, HOME / "quarantine")
-                self.q.put(("quarantined", sel[0] if sel else None))
+                quarantine(pathlib.Path(r.verdict.path), r.verdict, HOME / "quarantine")
+                self.q.put(("quarantined", r))
             except (QuarantineError, StaleVerdict) as e:
                 self.q.put(("error", ("Not quarantined", str(e))))
         self.run_bg("Quarantining...", job)
+
+    def report(self) -> dict:
+        rows = []
+        for r in self.records:
+            d = {"where": r.where, "status": r.status}
+            if r.verdict is not None:
+                d.update(r.verdict.to_dict())
+            else:
+                d.update({"note": r.note, "target": r.target})
+            if "ai" in r.extra:
+                d["ai"] = asdict(r.extra["ai"])
+            if "cloud" in r.extra:
+                d["virustotal"] = r.extra["cloud"]
+            rows.append(d)
+        return {"generated": dt.datetime.now().isoformat(timespec="seconds"), "scan": self.scan_kind,
+                "scan_status": self.scan_status, "engines": self.get_scanner().engine_health(),
+                "sweep_coverage": self.sweep_coverage, "results": rows,
+                "note": "No threats detected is not proof of safety."}
 
     def save_report(self):
         p = filedialog.asksaveasfilename(defaultextension=".json", filetypes=[("JSON report", "*.json")])
         if not p:
             return
-        report = []
-        for v in self.results.values():
-            d = v.to_dict(); ex = self.extra.get(v.sha256, {})
-            if "ai" in ex:
-                d["ai"] = asdict(ex["ai"])
-            if "cloud" in ex:
-                d["virustotal"] = ex["cloud"]
-            report.append(d)
         try:
             with open(p, "x", encoding="utf-8") as fh:   # never overwrite (from ThreatLens)
-                json.dump(report, fh, indent=2)
+                json.dump(self.report(), fh, indent=2)
             self.status.set(f"Report saved: {p}")
         except FileExistsError:
             messagebox.showerror("Save failed", "That file already exists. Choose a new name.")
@@ -370,7 +461,7 @@ class App:
     def quarantine_manager(self):
         win = tk.Toplevel(self.root); win.title("Quarantine manager"); win.geometry("900x380")
         tv = ttk.Treeview(win, columns=("when", "verdict", "path"), show="headings")
-        for c, w in (("when", 150), ("verdict", 160), ("path", 560)):
+        for c, w in (("when", 150), ("verdict", 200), ("path", 520)):
             tv.heading(c, text=c.title()); tv.column(c, width=w)
         tv.pack(fill="both", expand=True, padx=10, pady=10)
 
@@ -392,6 +483,27 @@ class App:
                 messagebox.showerror("Restore failed", str(e), parent=win)
             refresh()
         ttk.Button(win, text="Restore selected", command=do_restore).pack(pady=(0, 10))
+        refresh()
+
+    def allowlist_manager(self):
+        win = tk.Toplevel(self.root); win.title("Allowlist (files you marked as false positives)"); win.geometry("900x360")
+        tv = ttk.Treeview(win, columns=("added", "name", "accepted"), show="headings")
+        for c, w, t in (("added", 150, "Added"), ("name", 220, "File"), ("accepted", 480, "Evidence accepted then")):
+            tv.heading(c, text=t); tv.column(c, width=w)
+        tv.pack(fill="both", expand=True, padx=10, pady=10)
+
+        def refresh():
+            tv.delete(*tv.get_children())
+            for e in allowlist.load(HOME).values():
+                tv.insert("", "end", iid=e["sha256"], values=(
+                    "older entry" if e.get("legacy") else (e.get("added") or "")[:16], e.get("name") or e["sha256"][:16],
+                    ", ".join(e.get("accepted_groups") or []) or "-"))
+
+        def remove():
+            sel = tv.selection()
+            if sel and messagebox.askyesno("Remove", "Remove this file from the allowlist?", parent=win):
+                allowlist.remove(HOME, sel[0]); self.scanner = None; refresh()
+        ttk.Button(win, text="Remove selected", command=remove).pack(pady=(0, 10))
         refresh()
 
 

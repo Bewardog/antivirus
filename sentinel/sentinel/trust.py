@@ -99,12 +99,23 @@ _PS = ("$s = Get-AuthenticodeSignature -LiteralPath $env:SENTINEL_TARGET; "
        "| ConvertTo-Json -Compress")
 
 
+# File types Windows Authenticode can sign (embedded or via catalog). Others report errors instead.
+SIGNABLE = {".exe", ".dll", ".sys", ".ocx", ".cpl", ".scr", ".drv", ".efi", ".mui", ".com", ".msi", ".msp",
+            ".msix", ".appx", ".cab", ".cat", ".ps1", ".psm1", ".psd1", ".ps1xml", ".js", ".vbs", ".wsf"}
+
+
 def map_windows_status(status: str, subject: str, trusted: set[str], is_os: bool = False,
-                       message: str = "") -> TrustResult:
+                       message: str = "", suffix: str | None = None) -> TrustResult:
     """Map Get-AuthenticodeSignature's Status to a TrustResult. Pure function, so it's unit-tested."""
     if status == "NotSigned":
         return TrustResult(NOT_SIGNED, "not signed")
     if status in ("NotSupportedFileFormat", "Incompatible"):
+        return TrustResult(UNSUPPORTED, "file type can't carry a digital signature")
+    # Found by CI on real Windows: for e.g. a .txt file Windows reports UnknownError with
+    # "The form specified for the subject is not one supported or known by the specified trust
+    # provider". The message is localised, so the file type decides as well.
+    if status == "UnknownError" and ("not one supported" in message or
+                                     (suffix is not None and suffix.lower() not in SIGNABLE)):
         return TrustResult(UNSUPPORTED, "file type can't carry a digital signature")
     if status == "HashMismatch":
         return TrustResult(INVALID, "signature present but the file was modified after signing")
@@ -139,7 +150,7 @@ def _check_windows(path: pathlib.Path, trusted: set[str]) -> TrustResult:
         why = first_error_line(r.stderr) or f"PowerShell exit code {r.returncode}"
         return TrustResult(UNAVAILABLE, f"signature check returned no status ({why})")
     return map_windows_status(info.get("Status", ""), info.get("Subject", "") or "", trusted,
-                              bool(info.get("IsOS")), info.get("Message", "") or "")
+                              bool(info.get("IsOS")), info.get("Message", "") or "", path.suffix)
 
 
 # ---------------------------------------------------------------- signify fallback

@@ -1,6 +1,6 @@
 [project]
 name = "sentinel-av"
-version = "0.4.0"
+version = "0.5.0"
 description = "Layered static malware scanner tuned for low false positives"
 requires-python = ">=3.10"
 dependencies = ["pefile", "yara-x", "lightgbm", "scikit-learn", "numpy", "psutil"]

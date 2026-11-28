@@ -157,6 +157,11 @@ class SignatureStates(Base):
         self.assertEqual(m("HashMismatch", "", self.T).level, trust.INVALID)
         self.assertEqual(m("NotTrusted", "", self.T).level, trust.UNTRUSTED_CHAIN)
         self.assertEqual(m("UnknownError", "", self.T).level, trust.UNAVAILABLE)
+        # what real Windows returns for a .txt (found by CI)
+        self.assertEqual(m("UnknownError", "", self.T, message="The form specified for the subject is not one "
+                           "supported or known by the specified trust provider.").level, trust.UNSUPPORTED)
+        self.assertEqual(m("UnknownError", "", self.T, suffix=".txt").level, trust.UNSUPPORTED)
+        self.assertEqual(m("UnknownError", "", self.T, suffix=".exe").level, trust.UNAVAILABLE)
         self.assertEqual(m("SomethingNew", "", self.T).level, trust.UNAVAILABLE)
         self.assertEqual(m("Valid", "CN=Microsoft Corporation, O=Microsoft Corporation", self.T).level,
                          trust.TRUSTED_SIGNER)

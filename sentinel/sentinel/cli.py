@@ -315,27 +315,82 @@ def cmd_extract(a):
 
 
 def cmd_train(a):
-    from .model import MalwareModel
-    Xs, ys, hs, ts = [], [], [], []
+    from .model import MalwareModel, DatasetError
+    Xs, ys, hs, ts, prov = [], [], [], [], []
     for f in a.data:
         d = np.load(f)
         fv = int(d["feature_version"]) if "feature_version" in d else 0
         if fv != features.FEATURE_VERSION:
             sys.exit(f"{f} uses feature format v{fv}; re-run `sentinel extract` (now v{features.FEATURE_VERSION})")
         Xs.append(d["X"]); ys.append(d["y"]); hs.append(d["sha256"]); ts.append(d["t"])
-    X, y = np.vstack(Xs), np.concatenate(ys)
+        prov.append(f"{pathlib.Path(f).name}: {len(d['y'])} samples")
+    X, y, H = np.vstack(Xs), np.concatenate(ys), np.concatenate(hs)
+    fams = None
+    if a.families:
+        fmap = {}
+        with open(a.families, newline="", encoding="utf-8") as fh:
+            for row in csv.reader(fh):
+                if len(row) >= 2 and len(row[0].strip()) == 64:
+                    fmap[row[0].strip().lower()] = row[1].strip()
+        fams = np.array([fmap.get(h, "") for h in H], dtype=object)
+        prov.append(f"family labels: {sum(1 for f in fams if f)} samples from {a.families}")
     print(f"loaded {len(y)} samples ({int((y == 0).sum())} benign, {int(y.sum())} malicious)")
-    m = MalwareModel.train(X, y, np.concatenate(hs), np.concatenate(ts), split=a.split,
-                           target_fpr_warn=a.fpr_warn, target_fpr_block=a.fpr_block)
+    try:
+        m = MalwareModel.train(X, y, H, np.concatenate(ts), split=a.split, target_fpr_warn=a.fpr_warn,
+                               target_fpr_block=a.fpr_block, families=fams, min_per_class=a.min_per_class,
+                               provenance=prov)
+    except DatasetError as e:
+        sys.exit(f"refusing to train: {e}")
     out = pathlib.Path(a.model_dir) if a.model_dir else HOME / "model"
     m.save(out)
-    r = m.report
-    print(f"split: {r.split}   train {r.n_train} / calibration {r.n_calibration} / test {r.n_test} "
-          f"({r.n_test_benign} benign, {r.n_test_malicious} malicious)")
-    print(f"MEASURED on held-out test set:  AUC {r.auc:.4f}")
-    print(f"  warn  threshold: false positives {r.fpr_warn:.3%}, detection {r.tpr_warn:.2%}")
-    print(f"  block threshold: false positives {r.fpr_block:.3%}, detection {r.tpr_block:.2%}")
+    r, th = m.report, m.thresholds
+    ci = lambda c: f"95% CI {c[0]:.3%}-{c[1]:.3%}"  # noqa: E731
+    print(f"split: {r.split}   " + "   ".join(f"{k}: {v['benign']} benign / {v['malicious']} malicious"
+                                            for k, v in r.class_balance.items()))
+    print(f"MEASURED on the untouched test set:  AUC {r.auc:.4f}")
+    print(f"  warn  threshold: false positives {r.fpr_warn:.3%} ({ci(r.fpr_warn_ci)}), "
+          f"detection {r.tpr_warn:.2%} ({ci(r.tpr_warn_ci)})")
+    print(f"  block threshold: false positives {r.fpr_block:.3%} ({ci(r.fpr_block_ci)}), "
+          f"detection {r.tpr_block:.2%} ({ci(r.tpr_block_ci)})")
+    print(f"  smallest false-positive rate this test set can measure: {r.block_fpr_resolution:.3%}")
+    print(f"  targets were {th.target_fpr_warn:.2%} / {th.target_fpr_block:.2%}; on calibration data the thresholds "
+          f"gave {th.calibration_fpr_warn:.3%} / {th.calibration_fpr_block:.3%}")
+    print(f"  leakage checks: {r.leakage}")
+    print("These are classifier numbers only, not the whole scanner; see BENCHMARK.md for end-to-end testing.")
     print(f"saved to {out}")
+
+
+def cmd_benchmark(a):
+    """End-to-end scanner benchmark on labelled folders (issue #10). Reports false positives and misses
+    separately, with 95% intervals. Run malware folders only inside an isolated VM."""
+    from .model import wilson
+    s = Scanner(HOME, pathlib.Path(a.model_dir) if a.model_dir else None, quiet_rules=True)
+    flagged = {"CONFIRMED_MALWARE", "USER_BLOCKED", "LIKELY_MALICIOUS", "SUSPICIOUS"}
+    out = {"engines": s.engine_health(), "classes": {}}
+    for label, d in (("benign", a.benign), ("malicious", a.malicious)):
+        if not d:
+            continue
+        counts, rules, n = {}, {}, 0
+        for f in _iter_files([d], a.exe_only):
+            v = s.scan_path(f)
+            n += 1
+            counts[v.verdict] = counts.get(v.verdict, 0) + 1
+            for fd in v.findings:
+                if fd["source"] == "yara":
+                    name = fd["description"].split()[1]
+                    rules[name] = rules.get(name, 0) + 1
+        k = sum(c for vv, c in counts.items() if vv in flagged)
+        lo, hi = wilson(k, n)
+        key = "flagged (false positives)" if label == "benign" else "flagged (detections)"
+        out["classes"][label] = {"files": n, "verdicts": counts, key: k, "rate": k / n if n else 0,
+                                 "rate_95ci": [lo, hi], "rule_hits": rules}
+        print(f"{label}: {n} files, {key}: {k} = {k / max(n, 1):.3%} (95% CI {lo:.3%}-{hi:.3%})")
+        print(f"  verdicts: {counts}")
+        if rules:
+            print(f"  rule hits: {rules}")
+    if a.json:
+        pathlib.Path(a.json).write_text(json.dumps(out, indent=2))
+        print(f"wrote {a.json}")
 
 
 def cmd_gui(a):
@@ -405,7 +460,14 @@ def main(argv=None):
                    help="'time' = newest samples held out for testing (recommended when dates exist)")
     t.add_argument("--fpr-warn", type=float, default=0.01)
     t.add_argument("--fpr-block", type=float, default=0.001)
+    t.add_argument("--families", help="CSV of sha256,family (e.g. MalwareBazaar signature) for family-aware splits")
+    t.add_argument("--min-per-class", type=int, default=20, help="minimum samples of each class in every split")
     t.set_defaults(fn=cmd_train)
+
+    b = sub.add_parser("benchmark", help="measure the whole scanner on labelled folders")
+    b.add_argument("--benign"); b.add_argument("--malicious")
+    b.add_argument("--exe-only", action="store_true"); b.add_argument("--json", help="write results to this file")
+    b.set_defaults(fn=cmd_benchmark)
 
     a = p.parse_args(argv)
     if a.cmd == "quarantine" and a.action == "restore" and not a.sha256:

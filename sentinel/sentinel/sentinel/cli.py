@@ -1,0 +1,343 @@
+"""Sentinel command line.
+
+  sentinel gui                                   desktop app
+  sentinel scan PATH...  [--explain] [--cloud] [--quarantine] [--exe-only] [--json] [-v]
+  sentinel sweep         [--explain]             running processes + everything set to auto-start
+  sentinel quick         [--explain]             sweep + Downloads, Desktop, Temp
+  sentinel explain FILE  [--cloud]               verdict + plain-English AI explanation
+  sentinel allow FILE / block FILE               record a false positive / confirmed malware
+  sentinel quarantine list | restore SHA256
+  sentinel rules                                 show loaded / skipped YARA rule files
+  sentinel extract --benign DIR --malicious DIR -o data.npz [--times first_seen.csv]
+  sentinel train data.npz... [--split time|random]
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import datetime as dt
+import hashlib
+import json
+import os
+import pathlib
+import sys
+from dataclasses import asdict
+
+import numpy as np
+
+from . import features
+from .scanner import Scanner, SEVERITY, FLAGGED, QUARANTINABLE
+
+HOME = pathlib.Path(os.environ.get("SENTINEL_HOME", pathlib.Path.home() / ".sentinel"))
+COLORS = {"CONFIRMED_MALWARE": "\033[91m", "LIKELY_MALICIOUS": "\033[91m", "SUSPICIOUS": "\033[93m",
+          "POSSIBLE_FALSE_POSITIVE": "\033[96m", "INCONCLUSIVE": "\033[93m", "ERROR": "\033[95m",
+          "SKIPPED": "\033[95m", "NO_THREATS_DETECTED": "\033[92m", "LIKELY_LEGITIMATE": "\033[92m"}
+SCRIPT_EXT = {".ps1", ".bat", ".cmd", ".vbs", ".js", ".jse", ".hta", ".wsf", ".com", ".scr"}
+
+
+def _iter_files(paths, exe_only=False):
+    for p in map(pathlib.Path, paths):
+        files = (q for q in p.rglob("*") if q.is_file()) if p.is_dir() else ([p] if p.is_file() else [])
+        for f in files:
+            if exe_only and not _looks_executable(f):
+                continue
+            yield f
+
+
+def _looks_executable(f: pathlib.Path) -> bool:
+    if f.suffix.lower() in SCRIPT_EXT:
+        return True
+    try:
+        with f.open("rb") as fh:
+            return fh.read(2) == b"MZ"
+    except OSError:
+        return False
+
+
+def _print_verdict(v, extra=""):
+    tty = sys.stdout.isatty()
+    c = COLORS.get(v.verdict, "") if tty else ""
+    r = "\033[0m" if c else ""
+    ml = f" ml={v.ml_score}" if v.ml_score is not None else ""
+    print(f"{c}{v.verdict:<24}{r} {v.path}{extra}  (score={v.score}{ml})")
+    for reason in v.reasons:
+        print(f"{'':25}- {reason}")
+
+
+def _explain(v, model, think=False):
+    from .llm import explain, format_explanation
+    print(format_explanation(explain(v, model=model, think=think), indent=" " * 25))
+
+
+def _cloud(v, a):
+    if not getattr(a, "cloud", False) or not v.sha256:
+        return None
+    from .cloud import lookup
+    return lookup(v.sha256)
+
+
+def _maybe_quarantine(v, a):
+    if not a.quarantine or v.verdict not in QUARANTINABLE:
+        return
+    from .quarantine import quarantine, QuarantineError
+    if not a.yes:
+        ans = input(f"{'':25}Quarantine this file? [y/N] ").strip().lower()
+        if ans != "y":
+            return
+    try:
+        q = quarantine(pathlib.Path(v.path), v, HOME / "quarantine", force=a.force)
+        print(f"{'':25}-> quarantined ({q.name}); undo with: sentinel quarantine restore {v.sha256}")
+    except QuarantineError as e:
+        print(f"{'':25}-> not quarantined: {e}")
+
+
+def _summary(counts):
+    order = [k for k in SEVERITY if k in counts]
+    print("summary: " + (", ".join(f"{k}={counts[k]}" for k in order) or "no files"))
+
+
+def _scanner(a):
+    s = Scanner(HOME, pathlib.Path(a.model_dir) if a.model_dir else None)
+    if s.model is None:
+        msg = s.model_problem or "no trained ML model yet"
+        print(f"[note] {msg}: using rules + heuristics only (reduced coverage)", file=sys.stderr)
+    return s
+
+
+# ---------------------------------------------------------------- commands
+def cmd_scan(a):
+    s = _scanner(a)
+    if a.cloud:
+        print("[note] --cloud: SHA-256 hashes of FLAGGED files are sent to VirusTotal", file=sys.stderr)
+    counts, results = {}, []
+    for f in _iter_files(a.paths, a.exe_only):
+        v = s.scan_path(f)
+        if a.cloud and v.verdict in FLAGGED:
+            c = _cloud(v, a)
+            if c and "malicious" in c:
+                v = s.scan_path(f, cloud=c)
+            elif c:
+                v.reasons.append(f"VirusTotal: {c.get('note') or c.get('error')}")
+        counts[v.verdict] = counts.get(v.verdict, 0) + 1
+        if a.json:
+            results.append(v.to_dict()); continue
+        if v.verdict not in ("NO_THREATS_DETECTED", "LIKELY_LEGITIMATE") or a.verbose:
+            _print_verdict(v)
+            if a.explain and v.verdict in FLAGGED:
+                _explain(v, a.llm_model, a.think)
+            _maybe_quarantine(v, a)
+    if a.json:
+        print(json.dumps(results, indent=2))
+    else:
+        _summary(counts)
+
+
+def cmd_sweep(a, extra_paths=()):
+    from .sweep import sweep
+    s = _scanner(a)
+    print("checking running processes and auto-start locations:")
+    counts = {}
+    for item, v, note in sweep(s):
+        if v is None:
+            if a.verbose or "missing" in note:
+                print(f"{'NOTE':<24} [{item.source}] {item.name}: {note}\n{'':25}  {item.command[:150]}")
+            continue
+        counts[v.verdict] = counts.get(v.verdict, 0) + 1
+        if v.verdict in FLAGGED or a.verbose:
+            _print_verdict(v, f"   [{item.source}: {item.name}]")
+            if a.explain and v.verdict in FLAGGED:
+                _explain(v, a.llm_model, a.think)
+    for p in extra_paths:
+        if p.is_dir():
+            print(f"scanning {p} (executables and scripts)")
+            for f in _iter_files([p], exe_only=True):
+                v = s.scan_path(f)
+                counts[v.verdict] = counts.get(v.verdict, 0) + 1
+                if v.verdict in FLAGGED or a.verbose:
+                    _print_verdict(v)
+                    if a.explain and v.verdict in FLAGGED:
+                        _explain(v, a.llm_model, a.think)
+    _summary(counts)
+
+
+def cmd_quick(a):
+    up = pathlib.Path(os.environ.get("USERPROFILE", pathlib.Path.home()))
+    tmp = pathlib.Path(os.environ.get("TEMP", "/tmp"))
+    cmd_sweep(a, [up / "Downloads", up / "Desktop", tmp])
+
+
+def cmd_explain(a):
+    s = _scanner(a)
+    p = pathlib.Path(a.file)
+    v = s.scan_path(p)
+    if a.cloud:
+        c = _cloud(v, a)
+        if c and "malicious" in c:
+            v = s.scan_path(p, cloud=c)
+        elif c:
+            v.reasons.append(f"VirusTotal: {c.get('note') or c.get('error')}")
+    from .llm import explain, format_explanation
+    ex = explain(v, model=a.llm_model, think=a.think)
+    if a.json:
+        print(json.dumps({"verdict": v.to_dict(), "ai": asdict(ex)}, indent=2)); return
+    _print_verdict(v)
+    print(format_explanation(ex, indent=" " * 25))
+
+
+def _add_hash(listname, file):
+    HOME.mkdir(parents=True, exist_ok=True)
+    h = hashlib.sha256(pathlib.Path(file).read_bytes()).hexdigest()
+    with open(HOME / listname, "a", encoding="utf-8") as fh:
+        fh.write(f"{h}  # {pathlib.Path(file).name}  {dt.date.today()}\n")
+    print(f"added {h} to {HOME / listname}")
+
+
+def cmd_quarantine(a):
+    from .quarantine import list_items, restore, QuarantineError
+    q = HOME / "quarantine"
+    if a.action == "list":
+        items = list_items(q)
+        for it in items:
+            print(f"{it['sha256']}  {it['quarantined_at']}  {it['verdict']:<18} {it['original_path']}")
+        print(f"{len(items)} item(s) in {q}")
+    else:
+        try:
+            print(f"restored to {restore(a.sha256, q, pathlib.Path(a.to) if a.to else None)}")
+        except QuarantineError as e:
+            print(f"restore failed: {e}"); sys.exit(1)
+
+
+def cmd_rules(a):
+    from .signatures import SignatureEngine
+    e = SignatureEngine(HOME, quiet=True)
+    print(f"loaded {len(e.loaded)} rule file(s):")
+    for f in e.loaded:
+        print(f"  {f}")
+    for s in e.skipped:
+        print(f"  SKIPPED {s}")
+    print(f"add your own or community rules to: {HOME / 'rules'}")
+
+
+def cmd_extract(a):
+    times_map = {}
+    if a.times:
+        with open(a.times, newline="", encoding="utf-8") as fh:
+            for row in csv.reader(fh):
+                if len(row) >= 2 and len(row[0].strip()) == 64:
+                    try:
+                        times_map[row[0].strip().lower()] = dt.datetime.fromisoformat(row[1].strip()).timestamp()
+                    except ValueError:
+                        pass
+    X, y, H, T = [], [], [], []
+    for label, d in ((0, a.benign), (1, a.malicious)):
+        if not d:
+            continue
+        n = 0
+        for f in _iter_files([d]):
+            try:
+                data = f.read_bytes()
+                vec, facts = features.extract(data)
+            except Exception as e:
+                print(f"skip {f}: {e}", file=sys.stderr); continue
+            X.append(vec); y.append(label); H.append(facts.sha256)
+            T.append(times_map.get(facts.sha256, f.stat().st_mtime if a.mtime_fallback else 0.0))
+            n += 1
+        print(f"{'benign' if label == 0 else 'malicious'}: {n} files")
+    np.savez_compressed(a.output, X=np.array(X), y=np.array(y), sha256=np.array(H), t=np.array(T),
+                        feature_version=features.FEATURE_VERSION)
+    print(f"wrote {a.output}")
+
+
+def cmd_train(a):
+    from .model import MalwareModel
+    Xs, ys, hs, ts = [], [], [], []
+    for f in a.data:
+        d = np.load(f)
+        fv = int(d["feature_version"]) if "feature_version" in d else 0
+        if fv != features.FEATURE_VERSION:
+            sys.exit(f"{f} uses feature format v{fv}; re-run `sentinel extract` (now v{features.FEATURE_VERSION})")
+        Xs.append(d["X"]); ys.append(d["y"]); hs.append(d["sha256"]); ts.append(d["t"])
+    X, y = np.vstack(Xs), np.concatenate(ys)
+    print(f"loaded {len(y)} samples ({int((y == 0).sum())} benign, {int(y.sum())} malicious)")
+    m = MalwareModel.train(X, y, np.concatenate(hs), np.concatenate(ts), split=a.split,
+                           target_fpr_warn=a.fpr_warn, target_fpr_block=a.fpr_block)
+    out = pathlib.Path(a.model_dir) if a.model_dir else HOME / "model"
+    m.save(out)
+    r = m.report
+    print(f"split: {r.split}   train {r.n_train} / calibration {r.n_calibration} / test {r.n_test} "
+          f"({r.n_test_benign} benign, {r.n_test_malicious} malicious)")
+    print(f"MEASURED on held-out test set:  AUC {r.auc:.4f}")
+    print(f"  warn  threshold: false positives {r.fpr_warn:.3%}, detection {r.tpr_warn:.2%}")
+    print(f"  block threshold: false positives {r.fpr_block:.3%}, detection {r.tpr_block:.2%}")
+    print(f"saved to {out}")
+
+
+def cmd_gui(a):
+    from .gui import main as gui_main
+    gui_main()
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="sentinel", description="Layered static malware scanner")
+    p.add_argument("-m", "--model-dir", help=f"default {HOME / 'model'}")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def ai_flags(sp):
+        sp.add_argument("--explain", action="store_true", help="local AI explanation for flagged files")
+        sp.add_argument("--llm-model", help="Ollama model (default $SENTINEL_LLM_MODEL or gemma4:12b)")
+        sp.add_argument("--think", action="store_true", help="let the AI reason first (slower, deeper)")
+        sp.add_argument("-v", "--verbose", action="store_true")
+
+    sub.add_parser("gui", help="open the desktop app").set_defaults(fn=cmd_gui)
+
+    s = sub.add_parser("scan", help="scan files or folders"); s.add_argument("paths", nargs="+"); ai_flags(s)
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--exe-only", action="store_true", help="only executables and scripts (faster)")
+    s.add_argument("--cloud", action="store_true", help="VirusTotal hash lookup for flagged files (VT_API_KEY)")
+    s.add_argument("--quarantine", action="store_true", help="offer to quarantine confirmed/likely malware")
+    s.add_argument("--yes", action="store_true", help="don't ask before each quarantine")
+    s.add_argument("--force", action="store_true", help="allow quarantining inside Program Files")
+    s.set_defaults(fn=cmd_scan)
+
+    sw = sub.add_parser("sweep", help="check running processes and auto-start entries"); ai_flags(sw)
+    sw.set_defaults(fn=cmd_sweep)
+    qk = sub.add_parser("quick", help="sweep + Downloads, Desktop, Temp"); ai_flags(qk)
+    qk.set_defaults(fn=cmd_quick)
+
+    ex = sub.add_parser("explain", help="verdict + AI explanation for one file"); ex.add_argument("file")
+    ex.add_argument("--json", action="store_true"); ex.add_argument("--cloud", action="store_true")
+    ex.add_argument("--llm-model"); ex.add_argument("--think", action="store_true", help="deep reasoning (slower)")
+    ex.set_defaults(fn=cmd_explain)
+
+    al = sub.add_parser("allow", help="mark a file as a false positive"); al.add_argument("file")
+    al.set_defaults(fn=lambda a: _add_hash("allowlist.txt", a.file))
+    bl = sub.add_parser("block", help="mark a file as malware"); bl.add_argument("file")
+    bl.set_defaults(fn=lambda a: _add_hash("blocklist.txt", a.file))
+
+    q = sub.add_parser("quarantine", help="list or restore quarantined files")
+    q.add_argument("action", choices=["list", "restore"]); q.add_argument("sha256", nargs="?")
+    q.add_argument("--to", help="restore to a different path"); q.set_defaults(fn=cmd_quarantine)
+
+    sub.add_parser("rules", help="show loaded YARA rules").set_defaults(fn=cmd_rules)
+
+    e = sub.add_parser("extract", help="extract training features from labelled folders")
+    e.add_argument("--benign"); e.add_argument("--malicious"); e.add_argument("-o", "--output", required=True)
+    e.add_argument("--times", help="CSV of sha256,first_seen_iso_date (e.g. from MalwareBazaar) for time split")
+    e.add_argument("--mtime-fallback", action="store_true", help="use file modified time when no first-seen date")
+    e.set_defaults(fn=cmd_extract)
+
+    t = sub.add_parser("train", help="train the ML model"); t.add_argument("data", nargs="+")
+    t.add_argument("--split", choices=["time", "random"], default="random",
+                   help="'time' = newest samples held out for testing (recommended when dates exist)")
+    t.add_argument("--fpr-warn", type=float, default=0.01)
+    t.add_argument("--fpr-block", type=float, default=0.001)
+    t.set_defaults(fn=cmd_train)
+
+    a = p.parse_args(argv)
+    if a.cmd == "quarantine" and a.action == "restore" and not a.sha256:
+        p.error("restore needs the SHA-256 shown by `sentinel quarantine list`")
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

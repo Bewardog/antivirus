@@ -222,8 +222,8 @@ def _write_record(op: pathlib.Path, rec: dict, exclusive: bool = False) -> None:
 
 
 def _system_tool(name: str) -> str:
-    root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
-    return str(pathlib.Path(root) / "System32" / name)
+    from .winutil import system_exe
+    return system_exe(name)
 
 
 def _current_user_sid() -> str | None:

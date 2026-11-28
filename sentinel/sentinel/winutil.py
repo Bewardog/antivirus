@@ -7,10 +7,15 @@ modules, and Windows PowerShell 5.1 (powershell.exe) then fails to load its own 
 The query silently returned nothing, so every signature looked "unavailable".
 Fix: drop PSModulePath from the child's environment so powershell.exe uses its defaults.
 Values are passed via environment variables, never spliced into the command text.
+
+0.5.1 (#11): system programs (powershell.exe, schtasks.exe, icacls.exe ...) are started by their
+full path under %SystemRoot%\System32, never looked up through PATH or the current folder,
+where a planted powershell.exe could otherwise be picked up (worse when elevated).
 """
 from __future__ import annotations
 
 import os
+import pathlib
 import subprocess
 from dataclasses import dataclass
 
@@ -30,8 +35,28 @@ def clean_env(extra: dict | None = None) -> dict:
     return env
 
 
+class SystemToolMissing(OSError):
+    pass
+
+
+def system_root() -> pathlib.Path:
+    root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+    return pathlib.Path(root)
+
+
+def system_exe(name: str) -> str:
+    """Absolute path of a Windows system program (no PATH lookup)."""
+    if name.lower() == "powershell.exe":
+        p = system_root() / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    else:
+        p = system_root() / "System32" / name
+    if os.name == "nt" and not p.is_file():
+        raise SystemToolMissing(f"{name} not found at {p}")
+    return str(p)
+
+
 def run_powershell(script: str, extra_env: dict | None = None, timeout: float = 60) -> PSResult:
-    r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+    r = subprocess.run([system_exe("powershell.exe"), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                         "-Command", script], capture_output=True, text=True, timeout=timeout,
                        env=clean_env(extra_env), creationflags=CREATE_NO_WINDOW)
     return PSResult(r.stdout or "", r.stderr or "", r.returncode)

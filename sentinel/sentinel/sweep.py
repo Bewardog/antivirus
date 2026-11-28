@@ -39,6 +39,10 @@ from dataclasses import dataclass, field
 _EXE_RE = re.compile(r'^\s*"?(.+?\.(?:exe|dll|sys|com|scr|bat|cmd|ps1|vbs|js))"?(?:\s|,|$)', re.I)
 _TOKEN = re.compile(r'"([^"]*)"|(\S+)')
 SCRIPT_HOSTS = {"wscript", "cscript"}
+# PowerShell options that take a value (so the value isn't mistaken for a script path)
+PS_VALUE_FLAGS = {"-executionpolicy", "-ep", "-exec", "-ex", "-windowstyle", "-w", "-win", "-version", "-v",
+                  "-configurationname", "-inputformat", "-if", "-outputformat", "-of", "-o",
+                  "-workingdirectory", "-wd", "-psconsolefile", "-settingsfile", "-custompipename"}
 INTERPRETERS = {"python", "pythonw", "py", "node", "perl", "ruby"}
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 # Bare program names Windows resolves from System32 (so "powershell -c ..." isn't reported as unresolved)
@@ -85,6 +89,7 @@ class Entry:
 class SweepReport:
     entries: list[Entry] = field(default_factory=list)
     collectors: dict[str, str] = field(default_factory=dict)
+    collector_codes: dict[str, str] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
     canceled: bool = False
 
@@ -215,8 +220,21 @@ def targets_from_command(cmd: str, _depth: int = 0) -> list[Target]:
             if t in ("-command", "-c", "/command"):
                 out.append(Target("inline-command", None, flags(i) + "-c " + " ".join(toks[i + 1:]), "powershell -Command"))
                 return out
-        rest = [t for t in toks if not t.startswith("-")]
-        if rest:
+        # no -File/-Command: the first non-option token is a script path (e.g.
+        # `powershell -ExecutionPolicy Bypass C:\\x.ps1`) or else command text
+        i = 0
+        while i < len(toks):
+            if low[i] in PS_VALUE_FLAGS:
+                i += 2
+                continue
+            if low[i].startswith("-"):
+                i += 1
+                continue
+            break
+        if i < len(toks):
+            first = toks[i]
+            if re.search(r"(?i)\.ps1$", first.strip('"')):
+                out.append(_path_target("script", first.strip('"'), "powershell (script path without -File)"))
             out.append(Target("inline-command", None, "powershell " + args, "powershell"))
     elif host in SCRIPT_HOSTS:
         for t in toks:
@@ -290,16 +308,22 @@ def _item(source, name, command, extra_targets=()) -> Item:
     return Item(source, name, command, exe, t)
 
 
-def processes() -> list[Item]:
+def processes(problems: list[str] | None = None) -> list[Item]:
+    """EVERY process instance (issue #6, 0.5.1): two powershell.exe processes can run completely
+    different scripts, so nothing is de-duplicated here. aggregate() merges identical targets later,
+    keeping every PID as a source."""
     import psutil
-    out, seen = [], set()
+    out, hidden = [], 0
     for pr in psutil.process_iter(["pid", "name", "exe", "cmdline"]):
         exe = pr.info.get("exe")
-        if not exe or exe in seen:
+        cmdline = pr.info.get("cmdline")
+        if not exe:
+            if pr.info.get("pid") not in (0, 4):          # System Idle / System have no file
+                hidden += 1
             continue
-        seen.add(exe)
-        cmdline = pr.info.get("cmdline") or []
-        cmd = " ".join(f'"{c}"' if " " in c else c for c in cmdline) or exe
+        if cmdline is None:
+            hidden += 1                                   # we know the file but not its arguments
+        cmd = " ".join(f'"{c}"' if " " in c else c for c in (cmdline or [])) or f'"{exe}"'
         it = _item("process", f"{pr.info.get('name')} (pid {pr.info.get('pid')})", cmd)
         # the OS tells us the real program file; argv[0] may be a bare or fake name
         real = Target("executable", pathlib.Path(exe))
@@ -309,10 +333,13 @@ def processes() -> list[Item]:
             it.targets.insert(0, real)
         it.path = real.path
         out.append(it)
+    if hidden and problems is not None:
+        problems.append(f"{hidden} process(es) couldn't be fully inspected (protected or exited; "
+                        "run as administrator to see more)")
     return out
 
 
-def _reg_values(hive, key, view=0):
+def _reg_values(hive, key, view=0, problems: list[str] | None = None, label: str = ""):
     import winreg
     try:
         with winreg.OpenKey(hive, key, 0, winreg.KEY_READ | view) as k:
@@ -322,17 +349,22 @@ def _reg_values(hive, key, view=0):
                     yield winreg.EnumValue(k, i); i += 1
                 except OSError:
                     break
-    except OSError:
+    except FileNotFoundError:
+        return                                            # key absent: nothing configured there
+    except OSError as e:
+        if problems is not None:
+            problems.append(f"couldn't read {label or key} ({type(e).__name__})")
         return
 
 
-def run_keys() -> list[Item]:
+def run_keys(problems: list[str] | None = None) -> list[Item]:
     import winreg
     out = []
     for hive, hname in ((winreg.HKEY_CURRENT_USER, "HKCU"), (winreg.HKEY_LOCAL_MACHINE, "HKLM")):
         for sub in ("Run", "RunOnce"):
             for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
-                for name, val, _ in _reg_values(hive, rf"Software\Microsoft\Windows\CurrentVersion\{sub}", view):
+                for name, val, _ in _reg_values(hive, rf"Software\Microsoft\Windows\CurrentVersion\{sub}", view,
+                                                problems, f"{hname} {sub}"):
                     out.append(_item(f"{sub} key {hname}", name, str(val)))
     return out
 
@@ -343,9 +375,9 @@ def service_item(name: str, image_path: str, service_dll: str | None) -> Item:
     return _item("service/driver", name, image_path, extra)
 
 
-def services() -> list[Item]:
+def services(problems: list[str] | None = None) -> list[Item]:
     import winreg
-    out, base = [], r"SYSTEM\CurrentControlSet\Services"
+    out, base, unreadable = [], r"SYSTEM\CurrentControlSet\Services", 0
     with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base) as root:
         i = 0
         while True:
@@ -357,7 +389,10 @@ def services() -> list[Item]:
                 with winreg.OpenKey(root, name) as k:
                     img = winreg.QueryValueEx(k, "ImagePath")[0]
                     start = winreg.QueryValueEx(k, "Start")[0]
+            except FileNotFoundError:
+                continue                                  # no ImagePath/Start: not a runnable service
             except OSError:
+                unreadable += 1
                 continue
             if start not in (0, 1, 2):  # boot, system, automatic
                 continue
@@ -366,9 +401,13 @@ def services() -> list[Item]:
                 try:
                     with winreg.OpenKey(root, name + r"\Parameters") as pk:
                         dll = str(winreg.QueryValueEx(pk, "ServiceDll")[0])
-                except OSError:
+                except FileNotFoundError:
                     pass
+                except OSError:
+                    unreadable += 1
             out.append(service_item(name, str(img), dll))
+    if unreadable and problems is not None:
+        problems.append(f"{unreadable} service entr(ies) couldn't be read (access denied)")
     return out
 
 
@@ -393,21 +432,16 @@ def parse_task_json(text: str) -> list[Item]:
 TASK_SOURCE = {"used": ""}
 
 
-def scheduled_tasks() -> list[Item]:
-    from .winutil import run_powershell
-    try:
-        r = run_powershell(_PS_TASKS, timeout=180)
-        if r.returncode == 0 and r.stdout.strip():
-            TASK_SOURCE["used"] = "Get-ScheduledTask"
-            return parse_task_json(r.stdout)
-    except Exception:
-        pass
-    TASK_SOURCE["used"] = "schtasks fallback (English Windows only)"
-    # fallback: English-only CSV headers
-    r = subprocess.run(["schtasks", "/query", "/fo", "csv", "/v"], capture_output=True, text=True,
-                       timeout=180, creationflags=CREATE_NO_WINDOW)
+def parse_schtasks_csv(text: str, problems: list[str] | None = None) -> list[Item]:
+    """English `schtasks /query /fo csv /v` output. Other languages have translated headers,
+    which is reported instead of silently returning nothing."""
+    rows = list(csv.DictReader(io.StringIO(text or "")))
+    if rows and "Task To Run" not in rows[0]:
+        if problems is not None:
+            problems.append("schtasks output isn't in English, so scheduled tasks couldn't be read")
+        return []
     out, seen = [], set()
-    for row in csv.DictReader(io.StringIO(r.stdout)):
+    for row in rows:
         cmd, name = row.get("Task To Run", ""), row.get("TaskName", "")
         if not cmd or cmd == "Task To Run" or cmd.startswith("COM handler") or (name, cmd) in seen:
             continue
@@ -416,31 +450,89 @@ def scheduled_tasks() -> list[Item]:
     return out
 
 
+def scheduled_tasks(problems: list[str] | None = None) -> list[Item]:
+    from .winutil import run_powershell, system_exe
+    try:
+        r = run_powershell(_PS_TASKS, timeout=180)
+        if r.returncode == 0 and r.stdout.strip():
+            TASK_SOURCE["used"] = "Get-ScheduledTask"
+            return parse_task_json(r.stdout)
+        if problems is not None:
+            problems.append(f"Get-ScheduledTask failed (exit code {r.returncode}); used the schtasks fallback")
+    except Exception as e:
+        if problems is not None:
+            problems.append(f"Get-ScheduledTask failed ({type(e).__name__}); used the schtasks fallback")
+    TASK_SOURCE["used"] = "schtasks fallback (English Windows only)"
+    r = subprocess.run([system_exe("schtasks.exe"), "/query", "/fo", "csv", "/v"], capture_output=True, text=True,
+                       timeout=180, creationflags=CREATE_NO_WINDOW)
+    if r.returncode != 0:
+        raise RuntimeError(f"schtasks failed (exit code {r.returncode})")
+    return parse_schtasks_csv(r.stdout, problems)
+
+
 def startup_item(lnk_name: str, target: str, arguments: str) -> Item:
     """Pure helper (unit-tested): a shortcut's target AND its arguments decide what runs."""
     cmd = (f'"{target}"' if target else "") + (f" {arguments}" if arguments else "")
     return _item("startup folder", lnk_name, cmd.strip() or lnk_name)
 
 
-def startup_folders() -> list[Item]:
-    dirs = [pathlib.Path(os.environ.get("APPDATA", "")) / r"Microsoft\Windows\Start Menu\Programs\Startup",
-            pathlib.Path(os.environ.get("ProgramData", "")) / r"Microsoft\Windows\Start Menu\Programs\StartUp"]
-    files = [f for d in dirs if d.is_dir() for f in d.iterdir() if f.is_file() and f.name.lower() != "desktop.ini"]
-    lnks = [str(f) for f in files if f.suffix.lower() == ".lnk"]
+def startup_dirs(problems: list[str] | None = None) -> list[pathlib.Path]:
+    dirs = []
+    for var, sub in (("APPDATA", r"Microsoft\Windows\Start Menu\Programs\Startup"),
+                     ("ProgramData", r"Microsoft\Windows\Start Menu\Programs\StartUp")):
+        base = os.environ.get(var, "").strip()
+        if not base:
+            if problems is not None:
+                problems.append(f"%{var}% isn't set, so that startup folder couldn't be checked")
+            continue
+        dirs.append(pathlib.Path(base) / sub)
+    return dirs
+
+
+def resolve_shortcuts(lnks: list[str], problems: list[str] | None = None) -> dict[str, tuple[str, str]]:
+    """Target + arguments of each .lnk. A failure here never stops the other entries."""
+    if not lnks:
+        return {}
+    ps = ("$s=New-Object -ComObject WScript.Shell; $env:SENTINEL_LNKS -split '\\|' | ForEach-Object { "
+          "try { $k=$s.CreateShortcut($_); [pscustomobject]@{l=$_; t=$k.TargetPath; a=$k.Arguments} } "
+          "catch { [pscustomobject]@{l=$_; t=''; a=''; e=$_.Exception.Message} } } | ConvertTo-Json -Compress")
     resolved = {}
-    if lnks:
-        ps = ("$s=New-Object -ComObject WScript.Shell; $env:SENTINEL_LNKS -split '\\|' | ForEach-Object { "
-              "$k=$s.CreateShortcut($_); [pscustomobject]@{l=$_; t=$k.TargetPath; a=$k.Arguments} } | ConvertTo-Json -Compress")
+    try:
         from .winutil import run_powershell
         r = run_powershell(ps, {"SENTINEL_LNKS": "|".join(lnks)}, timeout=60)
         res = json.loads(r.stdout or "[]")
         for e in ([res] if isinstance(res, dict) else res):
-            resolved[e["l"]] = (e.get("t") or "", e.get("a") or "")
+            if isinstance(e, dict) and e.get("l") and not e.get("e"):
+                resolved[e["l"]] = (e.get("t") or "", e.get("a") or "")
+    except Exception as e:
+        if problems is not None:
+            problems.append(f"couldn't read startup shortcuts ({type(e).__name__}); the shortcut files "
+                            "themselves are still scanned")
+        return {}
+    missing = [l for l in lnks if l not in resolved]
+    if missing and problems is not None:
+        problems.append(f"{len(missing)} startup shortcut(s) couldn't be resolved; the shortcut files are still scanned")
+    return resolved
+
+
+def startup_folders(problems: list[str] | None = None) -> list[Item]:
+    files = []
+    for d in startup_dirs(problems):
+        try:
+            if d.is_dir():
+                files += [f for f in d.iterdir() if f.is_file() and f.name.lower() != "desktop.ini"]
+        except OSError as e:
+            if problems is not None:
+                problems.append(f"couldn't list {d} ({type(e).__name__})")
+    resolved = resolve_shortcuts([str(f) for f in files if f.suffix.lower() == ".lnk"], problems)
     out = []
     for f in files:
         if f.suffix.lower() == ".lnk":
-            t, a = resolved.get(str(f), ("", ""))
-            it = startup_item(f.name, t, a)
+            if str(f) in resolved:
+                it = startup_item(f.name, *resolved[str(f)])
+            else:
+                it = Item("startup folder", f.name, "", None,
+                          [Target("unresolved", None, f.name, "shortcut target couldn't be read")])
             it.targets.append(Target("script", f, "", "the shortcut file itself"))
         else:
             it = _item("startup folder", f.name, f'"{f}"')
@@ -456,28 +548,40 @@ def _is_admin() -> bool:
         return False
 
 
-def collect(log=print) -> tuple[list[Item], dict[str, str]]:
+def collect(log=print, codes: dict | None = None) -> tuple[list[Item], dict[str, str]]:
+    """Run every collector. Status text per collector, plus typed codes in `codes`
+    (completed | partial | failed | not_applicable | not_covered). A collector that hit
+    problems keeps the entries it did find and is reported as partial (issue #8)."""
     items, status = [], {}
+    codes = codes if codes is not None else {}
     collectors = [("running programs (files on disk; memory not inspected)", processes)]
     if sys.platform == "win32":
         collectors += [("Run/RunOnce keys", run_keys), ("startup folders", startup_folders),
                        ("scheduled tasks", scheduled_tasks), ("services & drivers", services)]
     for label, fn in collectors:
+        problems: list[str] = []
         try:
-            got = fn(); items += got
-            status[label] = f"completed ({len(got)} entries)"
-            if fn is scheduled_tasks and TASK_SOURCE["used"]:
-                status[label] += f" via {TASK_SOURCE['used']}"
+            got = fn(problems); items += got
+            via = f" via {TASK_SOURCE['used']}" if fn is scheduled_tasks and TASK_SOURCE["used"] else ""
+            if problems:
+                codes[label] = "partial"
+                status[label] = f"partial ({len(got)} entries{via}): " + "; ".join(problems[:3])
+            else:
+                codes[label] = "completed"
+                status[label] = f"completed ({len(got)} entries){via}"
         except Exception as e:
+            codes[label] = "failed"
             status[label] = f"failed: {type(e).__name__}: {str(e)[:100]}"
         log(f"  {label}: {status[label]}")
     if sys.platform != "win32":
         for label in ("Run/RunOnce keys", "startup folders", "scheduled tasks", "services & drivers"):
             status[label] = "not available on this operating system"
+            codes[label] = "not_applicable"
     elif not _is_admin():
         status["note"] = "not running as administrator: some system scheduled tasks and services may be hidden"
     for label in ("browser extensions", "WMI subscriptions", "process memory / fileless malware", "rootkits"):
         status[label] = "not covered by Sentinel"
+        codes[label] = "not_covered"
     return items, status
 
 
@@ -508,8 +612,9 @@ def context_for(e: Entry) -> list[str]:
 
 
 def sweep(scanner, log=print, on_entry=None, cancel=None) -> SweepReport:
-    items, status = collect(log)
-    rep = SweepReport(entries=aggregate(items), collectors=status)
+    codes: dict[str, str] = {}
+    items, status = collect(log, codes)
+    rep = SweepReport(entries=aggregate(items), collectors=status, collector_codes=codes)
     for e in rep.entries:
         if cancel is not None and cancel.is_set():
             rep.canceled = True

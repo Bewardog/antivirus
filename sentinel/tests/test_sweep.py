@@ -28,6 +28,16 @@ class CommandParsing(unittest.TestCase):
     def tearDown(self):
         self.env.stop()
 
+    def test_positional_powershell_script(self):
+        for cmd in (r"powershell -ExecutionPolicy Bypass C:\Temp\x.ps1",
+                    r'powershell.exe -ep bypass -w hidden "C:\Temp\x.ps1" -arg 1',
+                    r"powershell -NoProfile C:\Temp\x.ps1"):
+            with self.subTest(cmd=cmd):
+                k = kinds(cmd)
+                self.assertIn(("script", r"C:\Temp\x.ps1"), k)
+        # option values are not mistaken for scripts
+        self.assertNotIn("script", [x for x, _ in kinds(r"powershell -ExecutionPolicy Bypass -NoProfile")])
+
     def test_exe_from_command(self):
         X = sweep.exe_from_command
         self.assertEqual(X(r'"C:\Program Files\App\app.exe" --bg'), r"C:\Program Files\App\app.exe")
@@ -120,7 +130,7 @@ class SweepRun(Base):
         self.assertEqual(by["real"].verdict.verdict, "INCONCLUSIVE")
 
     def test_collector_failure_is_reported(self):
-        def boom():
+        def boom(problems=None):
             raise OSError("access denied")
         with mock.patch.object(sweep, "processes", boom), mock.patch.object(sweep.sys, "platform", "linux"):
             items, status = sweep.collect(log=lambda *a: None)
@@ -134,6 +144,73 @@ class SweepRun(Base):
 
     def test_processes_collector_runs(self):
         self.assertTrue(len(sweep.processes()) > 0)
+
+    # ---- 0.5.1 (#6 / #8) -------------------------------------------------------
+    def fake_procs(self, procs):
+        class P:
+            def __init__(self, info): self.info = info
+        return mock.patch("psutil.process_iter", return_value=[P(i) for i in procs])
+
+    def test_every_process_instance_is_examined(self):
+        ps = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+        procs = [{"pid": 10, "name": "powershell.exe", "exe": ps, "cmdline": [ps, "-NoProfile"]},
+                 {"pid": 11, "name": "powershell.exe", "exe": ps,
+                  "cmdline": [ps, "-w", "hidden", "-File", r"C:\Users\u\AppData\Local\Temp\evil.ps1"]},
+                 {"pid": 12, "name": "powershell.exe", "exe": ps, "cmdline": [ps, "-c", "Get-Date"]}]
+        with mock.patch.dict(os.environ, WINENV), self.fake_procs(procs):
+            items = sweep.processes()
+        self.assertEqual(len(items), 3)
+        entries = sweep.aggregate(items)
+        scripts = [e for e in entries if e.target.kind == "script"]
+        self.assertEqual(len(scripts), 1)
+        self.assertIn("evil.ps1", str(scripts[0].target.path))
+        exe = next(e for e in entries if e.target.kind == "executable")
+        self.assertEqual(len(exe.sources), 3)                  # every PID kept as a source
+
+    def test_hidden_processes_are_reported_as_a_problem(self):
+        procs = [{"pid": 99, "name": "x", "exe": None, "cmdline": None}]
+        problems = []
+        with self.fake_procs(procs):
+            sweep.processes(problems)
+        self.assertTrue(problems)
+
+    def test_partial_collector_keeps_entries(self):
+        def half(problems=None):
+            problems.append("2 entries unreadable")
+            return [sweep._item("Run key HKCU", "a", "powershell -c x")]
+        codes = {}
+        with mock.patch.object(sweep, "processes", half), mock.patch.object(sweep.sys, "platform", "linux"):
+            items, status = sweep.collect(log=lambda *a: None, codes=codes)
+        label = next(k for k in status if k.startswith("running programs"))
+        self.assertEqual(codes[label], "partial")
+        self.assertEqual(len(items), 1)
+
+    def test_startup_shortcut_failure_does_not_stop_other_entries(self):
+        d = self.dir / "Startup"; d.mkdir()
+        (d / "bad.lnk").write_bytes(b"L\x00garbage")
+        (d / "tool.bat").write_text("@echo off")
+        problems = []
+        with mock.patch.object(sweep, "startup_dirs", return_value=[d]), \
+             mock.patch("sentinel.winutil.run_powershell", side_effect=OSError("no powershell")):
+            items = sweep.startup_folders(problems)
+        names = {i.name for i in items}
+        self.assertEqual(names, {"bad.lnk", "tool.bat"})
+        lnk = next(i for i in items if i.name == "bad.lnk")
+        self.assertTrue(any(t.kind == "script" and t.path.name == "bad.lnk" for t in lnk.targets))
+        self.assertTrue(problems)
+
+    def test_missing_appdata_is_reported(self):
+        problems = []
+        with mock.patch.dict(os.environ, {"APPDATA": "", "ProgramData": ""}):
+            self.assertEqual(sweep.startup_dirs(problems), [])
+        self.assertEqual(len(problems), 2)
+
+    def test_non_english_schtasks_is_reported(self):
+        problems = []
+        out = sweep.parse_schtasks_csv('"Hostname","Aufgabenname","Auszuführende Aufgabe"\n"PC","\\x","c:\\a.exe"\n',
+                                       problems)
+        self.assertEqual(out, [])
+        self.assertTrue(problems)
 
 
 if __name__ == "__main__":

@@ -119,7 +119,7 @@ class Quarantine(Base):
             with self.assertRaises(Q.QuarantineError):
                 Q.quarantine(p, v, self.q)
         self.assertEqual(p.read_bytes(), HARMLESS)
-        self.assertEqual(list(self.q.iterdir()), [])
+        self.assertEqual([x for x in self.q.iterdir() if not x.name.startswith(".")], [])
 
     def test_refuses_windows_folder(self):
         win = self.dir / "Windows"; win.mkdir()
@@ -170,6 +170,143 @@ class Quarantine(Base):
         t = time.time()
         self.assertEqual(Q._xor(Q._xor(data)), data)
         self.assertLess(time.time() - t, 3.0)
+
+    # ---- 0.5.1 data safety (#3) -------------------------------------------------
+    def pending(self, op):
+        rec = json.loads((op / "record.json").read_text()); rec["status"] = "pending"
+        (op / "record.json").write_text(json.dumps(rec))
+
+    def test_recovery_keeps_copy_when_a_different_file_replaced_the_original(self):
+        p, v = self.blocked_file()
+        op = Q.quarantine(p, v, self.q)
+        self.pending(op)
+        p.write_bytes(b"a different file that now lives here")
+        notes = Q.recover(self.q)
+        self.assertTrue((op / "payload.qbin").exists())                 # only copy NOT destroyed
+        self.assertEqual(json.loads((op / "record.json").read_text())["status"], "needs_review")
+        self.assertIn("different file", notes[0])
+        self.assertEqual(p.read_bytes(), b"a different file that now lives here")
+
+    def test_recovery_keeps_copy_when_original_unreadable(self):
+        p, v = self.blocked_file()
+        op = Q.quarantine(p, v, self.q)
+        self.pending(op)
+        p.write_bytes(HARMLESS)
+        with mock.patch.object(Q, "sha256_file", side_effect=PermissionError("locked")):
+            Q.recover(self.q)
+        self.assertTrue(op.exists())
+
+    def test_recovery_completes_when_original_gone(self):
+        p, v = self.blocked_file()
+        op = Q.quarantine(p, v, self.q)
+        self.pending(op)
+        Q.recover(self.q)
+        self.assertEqual(json.loads((op / "record.json").read_text())["status"], "complete")
+
+    def test_recovery_flags_damaged_payload_instead_of_completing(self):
+        p, v = self.blocked_file()
+        op = Q.quarantine(p, v, self.q)
+        self.pending(op)
+        (op / "payload.qbin").write_bytes(b"damaged")
+        Q.recover(self.q)
+        self.assertEqual(json.loads((op / "record.json").read_text())["status"], "needs_review")
+
+    def test_final_record_write_failure_does_not_raise_and_is_recovered(self):
+        p, v = self.blocked_file()
+        real = Q._write_record
+        def flaky(op, rec, exclusive=False):
+            if not exclusive:
+                raise OSError("disk full")
+            return real(op, rec, exclusive)
+        with mock.patch.object(Q, "_write_record", side_effect=flaky):
+            op = Q.quarantine(p, v, self.q)
+        self.assertFalse(p.exists())
+        self.assertEqual(json.loads((op / "record.json").read_text())["status"], "pending")
+        Q.recover(self.q)
+        self.assertEqual(json.loads((op / "record.json").read_text())["status"], "complete")
+
+    def test_restore_refuses_when_destination_appears_mid_restore(self):
+        p, v = self.blocked_file()
+        op = Q.quarantine(p, v, self.q)
+        real = Q._write_exclusive
+        def racer(path, data):
+            real(path, data)
+            if ".sentinel-restore-" in path.name:
+                p.write_bytes(b"someone else's new file")     # appears after our checks
+        with mock.patch.object(Q, "_write_exclusive", side_effect=racer):
+            with self.assertRaises(Q.QuarantineError) as cm:
+                Q.restore(op.name, self.q)
+        self.assertIn("appeared", str(cm.exception))
+        self.assertEqual(p.read_bytes(), b"someone else's new file")    # never overwritten
+        self.assertTrue((op / "payload.qbin").exists())                 # still quarantined
+        self.assertEqual(json.loads((op / "record.json").read_text())["status"], "complete")
+        self.assertEqual([x for x in p.parent.iterdir() if "sentinel-restore" in x.name], [])
+
+    def test_restore_failed_write_leaves_no_partial_file(self):
+        p, v = self.blocked_file()
+        op = Q.quarantine(p, v, self.q)
+        def half(path, data):
+            path.write_bytes(data[:5]); raise OSError("disk full")
+        with mock.patch.object(Q, "_write_exclusive", side_effect=half):
+            with self.assertRaises(Q.QuarantineError):
+                Q.restore(op.name, self.q)
+        self.assertFalse(p.exists())
+        self.assertEqual([x.name for x in p.parent.iterdir() if x.name != "home"], [])
+        self.assertTrue((op / "payload.qbin").exists())
+
+    def test_interrupted_restore_is_undone_or_finished(self):
+        p, v = self.blocked_file()
+        op = Q.quarantine(p, v, self.q)
+        rec = json.loads((op / "record.json").read_text())
+        tmp = p.parent / ".x.sentinel-restore-1"; tmp.write_bytes(HARMLESS)
+        rec.update(status="restoring", restore_tmp=str(tmp), restore_dest=str(p))
+        (op / "record.json").write_text(json.dumps(rec))
+        Q.recover(self.q)                                    # dest never published -> undo
+        self.assertFalse(tmp.exists())
+        self.assertEqual(json.loads((op / "record.json").read_text())["status"], "complete")
+        rec.update(status="restoring", restore_tmp=str(tmp), restore_dest=str(p))
+        (op / "record.json").write_text(json.dumps(rec))
+        p.write_bytes(HARMLESS)                              # dest WAS published -> finish
+        Q.recover(self.q)
+        self.assertFalse(op.exists())
+
+    def test_find_rejects_path_like_keys(self):
+        with self.assertRaises(Q.QuarantineError):
+            Q.restore("../../etc", self.q)
+
+    def test_missing_file_gives_clean_error(self):
+        with self.assertRaises(Q.QuarantineError) as cm:
+            Q._check_not_link(self.dir / "gone.bin")
+        self.assertIn("no longer exists", str(cm.exception))
+
+    def test_storage_is_restricted(self):
+        p, v = self.blocked_file()
+        Q.quarantine(p, v, self.q)
+        self.assertTrue(Q.storage_protection(self.q).startswith("restricted"), Q.storage_protection(self.q))
+
+
+class ReparsePolicy(unittest.TestCase):
+    """Windows reparse tags, tested with fake lstat results so it runs everywhere."""
+    def st(self, attrs=0, tag=0, mode=0o100644):
+        return mock.Mock(st_mode=mode, st_file_attributes=attrs, st_reparse_tag=tag)
+
+    def test_plain_file_ok(self):
+        self.assertIsNone(Q._reparse_problem(self.st()))
+
+    def test_onedrive_and_compressed_allowed(self):
+        for tag in (0x9000001A, 0x9000601A, 0x9000F01A, 0x80000017, 0x80000013, 0x80000021):
+            self.assertIsNone(Q._reparse_problem(self.st(Q.REPARSE_POINT, tag)), hex(tag))
+
+    def test_links_junctions_mounts_refused(self):
+        for tag in (0xA000000C, 0xA0000003, 0xA0000027):
+            self.assertIn("link", Q._reparse_problem(self.st(Q.REPARSE_POINT, tag)))
+
+    def test_unknown_or_unreadable_tag_refused(self):
+        self.assertIn("unrecognised", Q._reparse_problem(self.st(Q.REPARSE_POINT, 0x8000001B)))
+        self.assertIn("couldn't be read", Q._reparse_problem(self.st(Q.REPARSE_POINT, 0)))
+
+    def test_symlink_mode_refused(self):
+        self.assertIn("symbolic", Q._reparse_problem(self.st(mode=0o120777)))
 
 
 if __name__ == "__main__":

@@ -18,7 +18,9 @@ from dataclasses import asdict
 from tkinter import ttk, filedialog, messagebox
 
 from . import llm, cloud
-from .cli import HOME, _add_hash, _iter_files
+from .cli import HOME, _iter_files
+from . import allowlist
+from .identity import StaleVerdict, verify as verify_identity
 from .quarantine import quarantine, list_items, restore, QuarantineError
 from .scanner import Scanner, SEVERITY, FLAGGED, QUARANTINABLE
 
@@ -133,6 +135,13 @@ class App:
                     self.status.set(payload)
                 elif kind == "refresh":
                     self.show_detail()
+                elif kind == "error":
+                    messagebox.showerror(*payload)
+                elif kind == "quarantined":
+                    if payload and self.tree.exists(payload):
+                        vals = self.tree.item(payload)["values"]
+                        self.tree.item(payload, values=("QUARANTINED", *vals[1:]))
+                    self.status.set("Quarantined. Restore it from the Quarantine manager if needed.")
                 elif kind == "replace":
                     old, new = payload
                     for iid, cur in list(self.results.items()):
@@ -215,6 +224,9 @@ class App:
                         self.q.put(("result", (s.scan_path(f), d.name)))
         self.run_bg("Quick scan...", job)
 
+    def context_for(self, v):
+        return getattr(self, "contexts", {}).get(v.path)
+
     # ------------------------------------------------------------ detail + actions
     def selected(self):
         sel = self.tree.selection()
@@ -270,37 +282,50 @@ class App:
             return
 
         def job():
+            try:
+                verify_identity(v)          # the answer must describe the file as it is now (#2)
+            except StaleVerdict as e:
+                self.q.put(("error", ("File changed", str(e)))); return
             res = cloud.lookup(v.sha256, key)
             self.extra.setdefault(v.sha256, {})["cloud"] = res
-            if "malicious" in res:  # re-score with the cloud layer included
-                nv = self.get_scanner().scan_path(pathlib.Path(v.path), cloud=res)
+            if "malicious" in res:  # re-score; the scanner ignores it if the bytes no longer match
+                nv = self.get_scanner().scan_path(pathlib.Path(v.path), cloud=res,
+                                                  context=self.context_for(v))
+                self.extra[nv.sha256] = self.extra[v.sha256]
                 self.q.put(("replace", (v, nv)))
             self.q.put(("refresh", None))
         self.run_bg("Looking up hash on VirusTotal...", job)
 
     def mark_fp(self):
         v = self.selected()
-        if v and messagebox.askyesno("Mark as false positive",
-                                     f"Add this file to your allowlist?\n\n{v.path}\n\nOnly do this if you're sure "
-                                     "it's legitimate. Future scans will treat this exact file as safe "
-                                     "(unless a high-confidence rule fires)."):
-            _add_hash("allowlist.txt", v.path)
-            self.scanner = None
-            self.status.set("Added to allowlist. Re-scan to see the updated verdict.")
+        if not v or not messagebox.askyesno(
+                "Mark as false positive",
+                f"Add this exact file to your allowlist?\n\n{v.path}\n\nOnly do this if you're sure it's "
+                "legitimate. The evidence it has now will be accepted; if NEW evidence appears later it will "
+                "be flagged again. Confirmed malware is never suppressed. You can undo this any time."):
+            return
+        try:
+            verify_identity(v)              # allow exactly what was scanned (#2)
+            allowlist.add(HOME, v)
+        except (StaleVerdict, ValueError) as e:
+            messagebox.showerror("Not allowlisted", str(e)); return
+        self.scanner = None
+        self.status.set("Added to allowlist. Re-scan to see the updated verdict.")
 
     def do_quarantine(self):
         v = self.selected()
         if not v or not messagebox.askyesno("Quarantine", f"Move this file into quarantine?\n\n{v.path}\n\n"
                                             "It can be restored later from the Quarantine manager."):
             return
-        try:
-            quarantine(pathlib.Path(v.path), v, HOME / "quarantine")
-            self.status.set("Quarantined. Restore it from the Quarantine manager if needed.")
-            sel = self.tree.selection()
-            if sel:
-                self.tree.item(sel[0], values=("QUARANTINED", v.score, self.tree.item(sel[0])["values"][2], v.path))
-        except QuarantineError as e:
-            messagebox.showerror("Not quarantined", str(e))
+        sel = self.tree.selection()
+
+        def job():                          # in the background so large files don't freeze the window
+            try:
+                quarantine(pathlib.Path(v.path), v, HOME / "quarantine")
+                self.q.put(("quarantined", sel[0] if sel else None))
+            except (QuarantineError, StaleVerdict) as e:
+                self.q.put(("error", ("Not quarantined", str(e))))
+        self.run_bg("Quarantining...", job)
 
     def save_report(self):
         p = filedialog.asksaveasfilename(defaultextension=".json", filetypes=[("JSON report", "*.json")])
@@ -333,7 +358,8 @@ class App:
         def refresh():
             tv.delete(*tv.get_children())
             for it in list_items(HOME / "quarantine"):
-                tv.insert("", "end", iid=it["sha256"], values=(it["quarantined_at"], it["verdict"], it["original_path"]))
+                label = it["verdict"] if not it.get("error") else f"{it['verdict']} ({it['error']})"
+                tv.insert("", "end", iid=it["operation"], values=(it["quarantined_at"], label, it["original_path"]))
 
         def do_restore():
             sel = tv.selection()

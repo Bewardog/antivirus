@@ -31,7 +31,7 @@ def lookup(sha256: str, api_key: str | None = None, min_interval: float = 15.0,
             a = json.load(r)["data"]["attributes"]
     except urllib.error.HTTPError as e:
         if e.code == 404:
-            return {"found": False, "note": "VirusTotal has never seen this file; safety unknown"}
+            return {"sha256": sha256, "found": False, "note": "VirusTotal has never seen this file; safety unknown"}
         if e.code in (401, 403):
             return {"error": "VirusTotal rejected the API key"}
         if e.code == 429:
@@ -40,7 +40,7 @@ def lookup(sha256: str, api_key: str | None = None, min_interval: float = 15.0,
     except Exception as e:
         return {"error": f"VirusTotal lookup failed ({type(e).__name__})"}
     st = a.get("last_analysis_stats", {})
-    return {"found": True, "malicious": int(st.get("malicious", 0)),
+    return {"sha256": sha256, "found": True, "malicious": int(st.get("malicious", 0)),
             "suspicious": int(st.get("suspicious", 0)),
             "total": int(sum(v for v in st.values() if isinstance(v, int))),
             "first_seen": a.get("first_submission_date"),

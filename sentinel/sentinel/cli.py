@@ -86,14 +86,15 @@ def _maybe_quarantine(v, a):
     if not a.quarantine or v.verdict not in QUARANTINABLE:
         return
     from .quarantine import quarantine, QuarantineError
+    from .identity import StaleVerdict
     if not a.yes:
         ans = input(f"{'':25}Quarantine this file? [y/N] ").strip().lower()
         if ans != "y":
             return
     try:
         q = quarantine(pathlib.Path(v.path), v, HOME / "quarantine", force=a.force)
-        print(f"{'':25}-> quarantined ({q.name}); undo with: sentinel quarantine restore {v.sha256}")
-    except QuarantineError as e:
+        print(f"{'':25}-> quarantined (operation {q.name}); undo with: sentinel quarantine restore {q.name}")
+    except (QuarantineError, StaleVerdict) as e:
         print(f"{'':25}-> not quarantined: {e}")
 
 
@@ -207,8 +208,10 @@ def cmd_allow(a):
     if v.verdict in ("SKIPPED", "ERROR"):
         sys.exit(f"can't allowlist: {v.verdict} ({'; '.join(v.reasons)})")
     try:
+        from .identity import verify, StaleVerdict
+        verify(v)
         e = allowlist.add(HOME, v, note=a.note or "")
-    except ValueError as err:
+    except (ValueError, StaleVerdict) as err:
         sys.exit(str(err))
     _print_verdict(v)
     print(f"allowlisted {e['sha256']} with its current evidence: {', '.join(e['accepted_groups']) or 'none'}")
@@ -237,8 +240,9 @@ def cmd_quarantine(a):
     if a.action == "list":
         items = list_items(q)
         for it in items:
-            print(f"{it['sha256']}  {it['quarantined_at']}  {it['verdict']:<18} {it['original_path']}")
-        print(f"{len(items)} item(s) in {q}")
+            err = f"  [{it['error']}]" if it.get("error") else ""
+            print(f"{it['operation']}  {it['quarantined_at']}  {it['verdict']:<18} {it['original_path']}{err}")
+        print(f"{len(items)} item(s) in {q}. Restore with: sentinel quarantine restore OPERATION")
     else:
         try:
             print(f"restored to {restore(a.sha256, q, pathlib.Path(a.to) if a.to else None)}")
@@ -391,7 +395,7 @@ def main(argv=None):
 
     a = p.parse_args(argv)
     if a.cmd == "quarantine" and a.action == "restore" and not a.sha256:
-        p.error("restore needs the SHA-256 shown by `sentinel quarantine list`")
+        p.error("restore needs the operation id (or SHA-256) shown by `sentinel quarantine list`")
     a.fn(a)
 
 

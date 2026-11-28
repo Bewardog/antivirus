@@ -1,107 +1,112 @@
-# Sentinel 0.4: layered static malware scanner (merged with ThreatLens)
+# Sentinel 0.5.1: layered static malware scanner
 
-Sentinel reads files without ever running them. It combines several independent checks, and
-**one weak signal can never make a file "malicious"**. Keep Microsoft Defender on. This is a
-transparent second opinion, not a replacement.
+Sentinel reads files without ever running them and combines several independent kinds of evidence.
+Its goal is to **tell real malware (especially info stealers) apart from false positives**: one
+weak signal, or the same evidence counted twice, can never make a file "malicious". Keep
+Microsoft Defender on. Sentinel is a transparent second opinion, not a replacement.
 
 ## Quick start (Windows 11)
-1. Install Python from python.org (keep "py launcher" and "tcl/tk" ticked).
-2. Unzip this folder somewhere, e.g. `Documents\Sentinel`.
-3. Double-click **Start.bat**. The first run installs everything into a private `.venv` folder, then opens the app.
-4. Optional local AI: install Ollama, then run `ollama pull gemma4:12b`. It fits fully on your 16 GB RTX 5060 Ti.
+1. Install Python 3.12 or newer from python.org (keep "py launcher" and "tcl/tk" ticked).
+2. Put the `sentinel` folder somewhere, e.g. `Documents\Sentinel`.
+3. Double-click **Start.bat**. The first run installs pinned dependencies into a private `.venv`;
+   every later run checks the install and repairs it if needed.
+4. Optional local AI: install Ollama, then run `ollama pull gemma4:12b`.
 5. Optional VirusTotal: paste a free API key into the app. Only file hashes are sent, and only when you click.
 
-Command line (from the folder, after the first run): `.venv\Scripts\activate`, then `sentinel --help`.
+Command line: `.venv\Scripts\activate`, then `sentinel --help`. First real run? Follow **TESTING.md**.
 
-## Verdicts
-| Verdict | Meaning |
+## How a verdict is reached
+Every observation is a numbered **finding** (F1, F2, ...) with a *group* (what underlying evidence
+it is) and a *kind*:
+
+| Kind | Examples |
 |---|---|
-| CONFIRMED MALWARE | On your blocklist, or a high-confidence rule matched an untrusted file |
-| LIKELY MALICIOUS | Score of 3 or more from **two or more independent** checks |
-| SUSPICIOUS | Score of 2, or a *trusted* file with strong evidence against it (possible compromised software) |
-| POSSIBLE FALSE POSITIVE | Validly signed by a trusted publisher (or allowlisted by you) with only weak evidence |
-| INCONCLUSIVE | A little evidence, or a malformed executable |
-| NO THREATS DETECTED | Nothing found. **Not proof of safety**; the reasons list any missing coverage (e.g. no ML model) |
-| LIKELY LEGITIMATE | Nothing found, plus independent evidence of legitimacy |
-| SKIPPED / ERROR | Not analysed. Never reported as clean |
+| content | YARA rules, info-stealer string heuristic |
+| structure | writable+executable sections, packing, inflated (padded) executables |
+| integrity | signature present but the file was modified after signing |
+| model | the ML classifier (once trained; correlated with content, documented) |
+| reputation | VirusTotal (opt-in) |
+| context | where the file auto-starts from (e.g. the Temp folder) |
 
-Evidence comes from independent **layers**: ML model, YARA rules, heuristics, VirusTotal (opt-in), and sweep
-context (e.g. "starts automatically from the Temp folder").
+Findings in the same group are **the same evidence** and count once; each kind is capped. Evidence
+strength is then: **confirmed** (a bundled, tested high-confidence rule), **strong** (3+ points from
+2+ kinds), **moderate**, **weak** or **none**.
 
-## What's in it
-- **Scan** a file, a folder, or a **Quick scan**: running programs, Run keys, Startup folders, scheduled tasks,
-  services and drivers, plus Downloads, Desktop and Temp.
-- **Explain with AI** (local Ollama). Advisory only; it can't change a verdict and never sees text from inside the file.
-- **VirusTotal lookup**: hash only, asks first, the key is never saved.
-- **Mark as false positive** → allowlist. **Quarantine**: encoded, re-hashed before moving, refuses `C:\Windows`,
-  restorable from the Quarantine manager. Nothing is ever permanently deleted.
-- **Save report** as JSON (never overwrites an existing file).
+| Evidence | Unsigned / unknown file | Validly signed by a trusted publisher |
+|---|---|---|
+| none | NO THREATS DETECTED (*not* proof of safety) | LIKELY LEGITIMATE |
+| weak | INCONCLUSIVE | POSSIBLE FALSE POSITIVE |
+| moderate | SUSPICIOUS | SUSPICIOUS |
+| strong | LIKELY MALICIOUS | LIKELY MALICIOUS (a signature isn't proof of harmlessness) |
+| confirmed | CONFIRMED MALWARE | CONFIRMED MALWARE |
+
+Also: **TEST FILE** (EICAR), **USER BLOCKED** (your blocklist), **ALLOWED BY USER** (your allowlist,
+only while the evidence is exactly the same or weaker), **SKIPPED**/**ERROR** (never reported as clean).
+Every result also shows potential **severity** (the highest *known* severity, marked when some findings
+are of unknown type), and **coverage**: each engine's status (completed, partial, unavailable, failed,
+not requested...), which decides whether the scan was complete.
+
+## Features
+- **Scan** a file, a folder, or a **Quick scan**: running programs (their files; memory isn't inspected),
+  Run keys, Startup shortcuts (target and arguments), scheduled tasks, services and drivers (including
+  svchost ServiceDlls), plus Downloads, Desktop and Temp. Scripts and DLLs started by PowerShell,
+  wscript, mshta, rundll32, regsvr32 or cmd are resolved and scanned. Commands are only parsed, never run.
+- **Explain with AI** (local Ollama): Sentinel's own findings are shown first, word for word; the AI's
+  text follows, labelled as unverified interpretation. It may say "unknown", can only suggest actions
+  that fit the verdict, can never change a verdict, never sees text from inside the file or from
+  third-party rules, and is marked **out of date** if the result changes afterwards.
+- **VirusTotal lookup**: hash only, asks first, the key is never saved; only an answer about this
+  exact file counts, and "never seen", "0 detections" and "lookup failed" are reported differently.
+- **Mark as false positive**: exact file, exactly the evidence it had (each finding and its strength);
+  anything new or stronger is shown again. Only weak/moderate results can be allowlisted. Reversible.
+- **Quarantine** (opt-in): one folder per operation, verified before the original is removed, rolled
+  back if the file is in use. Restore goes through a verified temporary file and never overwrites,
+  even if a file appears there mid-restore. Interrupted operations are recovered without ever
+  discarding the only copy. Works in OneDrive folders; refuses links and junctions. On Windows the
+  quarantine folder is restricted to your account and SYSTEM. XOR-obfuscated, not encrypted.
+- **Reports**: JSON with scan status, engine health and coverage; never overwrites.
 
 ## Rules
-Bundled rules are in `sentinel/rules/`. Add your own or community rules (e.g. YARA Forge) to
-`%USERPROFILE%\.sentinel\rules\`. Rules without `meta: confidence` count as **low**, so untested
-third-party rules can't condemn a file on their own. Files that fail to compile are skipped. `sentinel rules` lists them.
+Bundled rules are in `sentinel/rules/`; each has positive and negative test fixtures. Add your own or
+community rules to `%USERPROFILE%\.sentinel\rules\`. **Imported rules are capped at "low" confidence**
+and all of them together count as one piece of evidence. To raise a rule file, record how you tested it:
+`sentinel rules validate FILE --max medium --evidence REPORT.txt` (which known-bad samples it matched,
+and that it flagged nothing on clean files). Editing the rule file or the report removes the validation.
+Imported rules can never produce CONFIRMED MALWARE on their own. `sentinel rules` lists every file
+and its status.
 
-## Training the ML model (needed for full coverage)
+Sentinel skips its own rule, code and test files (they contain the patterns it detects), but only
+when they match the shipped `self_manifest.json` exactly; anything modified or unexpected in its
+folders is scanned.
+
+## ML model (needed for full coverage)
 ```
 sentinel extract --benign D:\data\benign --malicious D:\data\malware -o data.npz --times first_seen.csv
-sentinel train data.npz --split time
+sentinel train data.npz --split time --families families.csv
+sentinel benchmark --benign D:\data\benign_holdout --malicious D:\data\malware_holdout
 ```
-- Duplicates (same SHA-256) are removed; a hash labelled both ways is dropped.
-- Data is split three ways: **train / calibration / test**. Thresholds are set on calibration and the reported
-  numbers are **measured on the untouched test set**.
-- `--split time` holds out the *newest* samples, which shows how it does on new malware. It needs first-seen dates
-  (`--times` CSV of `sha256,date`, e.g. from MalwareBazaar's export) or `--mtime-fallback`.
-- To measure a 0.1% false-positive rate you need well over 1,000 benign *test* files (≈7,000+ benign total).
-  Training warns you if you have fewer.
-- **Handle malware only inside an isolated VM with networking off, and never run it.** `extract` only reads bytes,
-  so copy out just the `.npz`.
+Training removes duplicates, uses separate train / early-stopping / calibration / test sets, a common
+date cutoff for both classes (and refuses data that can't support it), family-aware splitting, and
+reports measured rates with 95% intervals plus leakage checks. **Handle malware only in an isolated VM
+with networking off, and never run it.** `extract` only reads bytes.
 
-## Tests
-`python -m unittest discover -s tests -v` runs 39 tests using only harmless data (EICAR and inert strings).
-
-## Changes in 0.4 (from Gemini's review, plus testing)
-- **AI error bug fixed:** a missing model showed "can't reach Ollama"; now it says `ollama pull <model>`.
-- **AI output is schema-enforced** (Ollama structured outputs), with a **Deep reasoning** toggle (`--think` / GUI
-  checkbox), off by default for speed. It falls back automatically if a model or Ollama version rejects the option.
-- **New rules for script droppers:** PowerShell download+execute with hiding/obfuscation, AMSI/Defender tampering,
-  JScript/VBScript downloaders, batch files abusing certutil/bitsadmin/mshta, and malicious shortcut (.lnk) files.
-- **New rules for modern stealers:** Chrome App-Bound Encryption bypass, multi-browser credential sweeps, and
-  Discord/Telegram/Steam session theft. The heuristic also accepts App-Bound bypass in place of DPAPI.
-- **Size caps** on rules, and modern shadow-copy wiping (wbadmin, PowerShell WMI) added to the ransomware rule.
-- **Chromium false positive fixed:** Chromium-based apps (Electron, Discord, VS Code) contain cookie and DPAPI code
-  and were flagged INCONCLUSIVE. The stealer heuristic now skips files over 50 MB unless they're mostly padding.
-- False-positive testing: 0 rule hits and 0 flags on 18,245 legitimate files (npm JavaScript, ~600 PowerShell/batch
-  scripts including Scoop's `iwr | iex` installer, Windows binaries, and Electron). Every new rule is verified to fire
-  on inert test samples. Feature format is now v4 (retrain if you trained on v3).
-
-## Changes in 0.3
-From ChatGPT's review of 0.2:
-1. Oversized files were "CLEAN" → now **SKIPPED**.
-2. Trusted signatures overrode evidence → they're now evidence of legitimacy, and strong evidence still flags the file.
-   Publisher matching is **exact** on the certificate's O/CN (substring matching would accept "Not Microsoft Corporation Ltd").
-3. ML-unavailable is now reported in every "no threats" result; old models with a different feature format are refused.
-4. Small rule set → support for user and community rule folders, with safe defaults for unrated rules.
-5. Entropy histogram kept only 64 of 256 bins → fixed (feature format v3; retrain needed).
-6. "Nothing found" ≠ "clean" → separate NO THREATS DETECTED / LIKELY LEGITIMATE / INCONCLUSIVE verdicts.
-7. Quarantine safeguards → re-hash, protected folders, encoded storage, verify before delete, restore.
-8. Training leakage (one validation set for early stopping and thresholds) → three-way split, dedupe, time split.
-9. Existing infections → sweep of running processes and all common auto-start locations.
-
-From ThreatLens: GUI, VirusTotal hash lookup with consent, file-changed-during-scan check, never-overwrite
-report saving, UTF-16 string matching.
-
-Found while merging:
-- `yara-python` has no Windows build for Python 3.14 → switched to **YARA-X** (VirusTotal's newer engine), which does.
-- Signature checks now use Windows' own `Get-AuthenticodeSignature`, which also recognises catalog-signed Windows
-  system files (they have no embedded signature).
-- Signatures are now checked for scripts and installers too, not just .exe/.dll.
-- The info-stealer heuristic flagged a large legitimate program because of generic strings ("Cookies",
-  "multipart/form-data", and "tdata" inside the word "metadata"). It now requires credential decryption (DPAPI) plus
-  two other stealer families.
+## Documentation
+- **TESTING.md**: running the tests and the Windows 11 first-run checklist.
+- **BENCHMARK.md**: what has been measured, how, and what hasn't.
+- **CHANGELOG.md**: what changed in each version and why.
 
 ## Known limits
-Static analysis only: no behavioural sandbox, no real-time protection, no unpacking or archive scanning.
-Fileless/in-memory malware, browser extensions, WMI persistence and rootkits are not covered.
-The Windows-specific parts (signature checks, registry/tasks/services sweep, the GUI on Windows) were written for
-Windows 11 but tested here on Linux with simulated inputs. Expect to report a few Windows-only bugs on first run.
+Static analysis only: no behavioural sandbox, no real-time protection, no unpacking or archive
+scanning, no process-memory inspection. Fileless malware, browser extensions, WMI persistence and
+rootkits are not covered; the sweep says so in its coverage report. Detection accuracy on real
+malware has **not** been measured yet (see BENCHMARK.md).
+
+## Open items
+- Broader stealer rules suggested in review (either-technique App-Bound bypass, reversed `curl -o`
+  order, NCrypt CNG indicators) need validation on real labelled samples in an isolated lab first (#14).
+- Train and benchmark the ML model on representative benign and malicious data (#10).
+- Choose a default AI context size after benchmarking Gemma locally; test Sentinel's actual prompt and
+  schema on Gemma, not only the standalone rubric (#9).
+- Benign Windows corpus of the software that most often causes false positives (#10).
+- Deferred to 0.6: ML training, ML-vs-heuristic evidence independence (#1), grouped dataset balancing,
+  EMBER2024 compatibility, a fuller imported-rule validation framework (#5).

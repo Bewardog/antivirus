@@ -1,8 +1,8 @@
 [project]
 name = "sentinel-av"
-version = "0.4.0"
+version = "0.5.1"
 description = "Layered static malware scanner tuned for low false positives"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 dependencies = ["pefile", "yara-x", "lightgbm", "scikit-learn", "numpy", "psutil"]
 
 [project.optional-dependencies]
@@ -23,4 +23,4 @@ build-backend = "setuptools.build_meta"
 include = ["sentinel*"]
 
 [tool.setuptools.package-data]
-sentinel = ["rules/*.yar"]
+sentinel = ["rules/*.yar", "self_manifest.json"]

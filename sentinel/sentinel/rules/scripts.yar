@@ -8,8 +8,9 @@
 rule PS_Download_Execute_Hidden
 {
     meta:
-        description = "PowerShell downloads and executes code while hiding or obfuscating it"
+        description = "Contains PowerShell that downloads and runs code while hiding or obfuscating it"
         family = "dropper"
+        group = "dropper:powershell"
         confidence = "medium"
     strings:
         $x1 = /\b(iex|Invoke-Expression)\b/ nocase ascii wide
@@ -29,8 +30,9 @@ rule PS_Download_Execute_Hidden
 rule PS_AMSI_Or_Defender_Tamper
 {
     meta:
-        description = "PowerShell that disables AMSI or Microsoft Defender protections"
+        description = "Contains PowerShell that would disable AMSI or Microsoft Defender protections"
         family = "defense-evasion"
+        group = "defense-evasion:amsi-defender"
         confidence = "medium"
     strings:
         $a1 = "AmsiUtils" nocase ascii wide
@@ -46,8 +48,9 @@ rule PS_AMSI_Or_Defender_Tamper
 rule WSH_Downloader
 {
     meta:
-        description = "JScript/VBScript that downloads a file and runs it via Windows Script Host"
+        description = "Contains JScript/VBScript that would download a file and run it via Windows Script Host"
         family = "dropper"
+        group = "dropper:wsh"
         confidence = "medium"
     strings:
         $s1 = "WScript.Shell" nocase ascii wide
@@ -66,8 +69,9 @@ rule WSH_Downloader
 rule Batch_LOLBin_Download_Execute
 {
     meta:
-        description = "Batch/command script using built-in Windows tools to fetch and run a payload"
+        description = "Contains commands that use built-in Windows tools to fetch and run a payload"
         family = "dropper"
+        group = "dropper:lolbin"
         confidence = "low"
     strings:
         $d1 = /certutil(\.exe)?\s+(-|\/)urlcache\s+(-|\/)split\s+(-|\/)f/ nocase ascii wide
@@ -83,8 +87,9 @@ rule Batch_LOLBin_Download_Execute
 rule LNK_Launches_Script_From_Web
 {
     meta:
-        description = "Shortcut file that launches PowerShell/mshta/cmd with a web address"
+        description = "Shortcut file whose command line starts PowerShell/mshta/cmd with a web address"
         family = "dropper"
+        group = "dropper:lnk"
         confidence = "medium"
     strings:
         $p1 = "powershell" nocase ascii wide

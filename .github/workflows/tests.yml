@@ -1,0 +1,36 @@
+# Runs Sentinel's tests on real Windows (and Linux) for every push and pull request.
+# On Windows this also exercises signature checks, registry/task/service collectors and the GUI.
+# Defender stays on: tests never write EICAR or anything malicious to disk.
+name: tests
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        python: ["3.14", "3.12"]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: sentinel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install (pinned versions)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -c requirements-lock.txt -e .
+      - name: Unit + integration tests
+        run: python -m unittest discover -s tests -v
+      - name: Smoke test the CLI on a real system file
+        if: runner.os == 'Windows'
+        run: |
+          sentinel scan C:\Windows\System32\cmd.exe -v
+          sentinel rules

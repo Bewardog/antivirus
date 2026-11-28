@@ -1,0 +1,66 @@
+"""Real Windows behaviour (#11). Skipped on other systems; run by CI on windows-latest and by
+`python -m unittest discover -s tests` on your PC. Read-only: nothing is modified or executed
+except PowerShell queries (Get-AuthenticodeSignature / Get-ScheduledTask).
+"""
+import os
+import pathlib
+import sys
+import unittest
+
+from helpers import Base, CLEAN_PE
+
+WIN = sys.platform == "win32"
+SYS32 = pathlib.Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+
+
+@unittest.skipUnless(WIN, "Windows only")
+class WindowsSignatures(Base):
+    def test_catalog_signed_system_file_is_trusted(self):
+        """notepad.exe/cmd.exe are catalog-signed (no embedded signature): the reason 0.3 moved to
+        Get-AuthenticodeSignature."""
+        from sentinel import trust
+        for name in ("cmd.exe", "notepad.exe"):
+            p = SYS32 / name
+            if not p.exists():
+                continue
+            with self.subTest(file=name):
+                r = trust.evaluate(p, p.read_bytes(), False, True)
+                self.assertEqual(r.level, trust.TRUSTED_SIGNER, r.detail)
+
+    def test_unsigned_file_and_unsupported_type(self):
+        from sentinel import trust
+        exe = self.write("unsigned.exe", CLEAN_PE)
+        self.assertEqual(trust.evaluate(exe, CLEAN_PE, False, True).level, trust.NOT_SIGNED)
+        txt = self.write("notes.txt", b"hello")
+        self.assertIn(trust.evaluate(txt, b"hello", False, False).level, (trust.UNSUPPORTED, trust.NOT_SIGNED))
+
+    def test_single_file_scan_of_system_file_is_likely_legitimate(self):
+        v = self.scanner().scan_path(SYS32 / "cmd.exe", verify_signature=True)
+        self.assertEqual(v.verdict, "LIKELY_LEGITIMATE", v.reasons)
+
+
+@unittest.skipUnless(WIN, "Windows only")
+class WindowsSweep(unittest.TestCase):
+    def test_every_collector_runs(self):
+        from sentinel import sweep
+        items, status = sweep.collect(log=lambda *a: None)
+        for name in ("Run/RunOnce keys", "startup folders", "scheduled tasks", "services & drivers"):
+            with self.subTest(collector=name):
+                self.assertTrue(status[name].startswith("completed"), status[name])
+        self.assertTrue(any(i.source == "service/driver" for i in items))
+        self.assertTrue(any(i.source == "scheduled task" for i in items))
+
+    def test_svchost_services_resolve_their_dll(self):
+        from sentinel import sweep
+        svc = [i for i in sweep.services() if any(t.via == "svchost ServiceDll" for t in i.targets)]
+        self.assertTrue(svc, "expected at least one svchost-hosted service with a ServiceDll")
+
+    def test_sweep_end_to_end(self):
+        import tempfile
+        from sentinel import scanner as S, sweep
+        rep = sweep.sweep(S.Scanner(pathlib.Path(tempfile.mkdtemp()), quiet_rules=True), log=lambda *a: None)
+        self.assertGreater(len(rep.entries), 10)
+
+
+if __name__ == "__main__":
+    unittest.main()

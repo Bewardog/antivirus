@@ -109,6 +109,7 @@ class FileFacts:
     is_dotnet: bool = False
     has_signature: bool = False
     overlay_size: int = 0
+    padding_section_bytes: int = 0   # raw bytes in near-empty (entropy < 1) sections: inflation trick
     max_section_entropy: float = 0.0
     wx_sections: list[str] = field(default_factory=list)
     import_count: int = 0
@@ -193,6 +194,8 @@ def _pe_features(data: bytes, facts: FileFacts) -> list[float]:
         names_vec[_hash_bin(name, SECTION_HASH_BINS)] += 1
         e = s.get_entropy()
         ents.append(e)
+        if e < 1.0 and s.SizeOfRawData > 1024 * 1024:
+            facts.padding_section_bytes += s.SizeOfRawData
         raw_virt.append(s.SizeOfRawData / max(s.Misc_VirtualSize, 1))
         if s.SizeOfRawData == 0:
             zero_raw += 1

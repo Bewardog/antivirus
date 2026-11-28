@@ -3,8 +3,9 @@
 rule EICAR_Test_File
 {
     meta:
-        description = "EICAR antivirus test file"
+        description = "EICAR antivirus test file (harmless)"
         family = "test"
+        group = "test:eicar"
         confidence = "high"
     strings:
         $e = "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
@@ -15,8 +16,9 @@ rule EICAR_Test_File
 rule Infostealer_Browser_And_Exfil
 {
     meta:
-        description = "Reads browser credential stores, decrypts with DPAPI, and has a webhook/bot exfil channel"
+        description = "Contains references to browser credential stores, DPAPI decryption and a webhook/bot upload address (static indicators, not observed behaviour)"
         family = "infostealer"
+        group = "infostealer"
         confidence = "medium"
     strings:
         $b1 = "Login Data" ascii wide
@@ -33,8 +35,9 @@ rule Infostealer_Browser_And_Exfil
 rule Infostealer_Wallet_Sweep
 {
     meta:
-        description = "Enumerates several crypto wallet locations"
+        description = "Contains references to several crypto-wallet locations"
         family = "infostealer"
+        group = "infostealer"
         confidence = "low"
     strings:
         $w1 = "wallet.dat" ascii wide nocase
@@ -49,25 +52,27 @@ rule Infostealer_Wallet_Sweep
 rule Ransomware_Shadow_Copy_Wipe
 {
     meta:
-        description = "Deletes volume shadow copies and disables recovery"
+        description = "Contains two or more different commands that delete backups / disable recovery"
         family = "ransomware"
         confidence = "medium"
+        group = "ransomware:recovery-tamper"
     strings:
-        $v1 = /vssadmin(\.exe)?\s+delete\s+shadows/ ascii wide nocase
-        $v2 = /wmic(\.exe)?\s+shadowcopy\s+delete/ ascii wide nocase
-        $r1 = /bcdedit(\.exe)?\s+\/set\s+\{default\}\s+recoveryenabled\s+no/ ascii wide nocase
-        $v3 = /wbadmin(\.exe)?\s+delete\s+(catalog|systemstatebackup)/ ascii wide nocase
-        $v4 = /Win32_ShadowCopy[^\r\n]{0,80}(Delete|Remove-(Wmi|Cim)Instance)/ ascii wide nocase
-        $v5 = /(Get-WmiObject|Get-CimInstance)\s+Win32_ShadowCopy[^\r\n]{0,40}\|\s*Remove-(Wmi|Cim)/ ascii wide nocase
+        // One string per distinct operation, so a single command can't satisfy "2 of them" (issue #14).
+        $vss = /vssadmin(\.exe)?\s+delete\s+shadows/ ascii wide nocase
+        $wmic = /wmic(\.exe)?\s+shadowcopy\s+delete/ ascii wide nocase
+        $wba = /wbadmin(\.exe)?\s+delete\s+(catalog|systemstatebackup)/ ascii wide nocase
+        $bcd = /bcdedit(\.exe)?\s+\/set\s+\{default\}\s+recoveryenabled\s+no/ ascii wide nocase
+        $ps = /Win32_ShadowCopy[^\r\n]{0,80}(Delete\(|Remove-(Wmi|Cim)(Instance|Object))/ ascii wide nocase
     condition:
-        filesize < 100MB and 2 of them and (uint16(0) == 0x5A4D or $v4 or $v5)
+        filesize < 100MB and 2 of them and (uint16(0) == 0x5A4D or $ps)
 }
 
 rule Process_Hollowing_Imports
 {
     meta:
-        description = "Import combination used for process hollowing/injection (also used by some debuggers)"
+        description = "Contains the API names used for process hollowing/injection (also used by debuggers and anti-cheat)"
         family = "injector"
+        group = "injector:hollowing"
         confidence = "low"
     strings:
         $a = "NtUnmapViewOfSection" ascii

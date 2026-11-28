@@ -5,9 +5,11 @@
   sentinel sweep         [--explain]             running processes + everything set to auto-start
   sentinel quick         [--explain]             sweep + Downloads, Desktop, Temp
   sentinel explain FILE  [--cloud]               verdict + plain-English AI explanation
-  sentinel allow FILE / block FILE               record a false positive / confirmed malware
+  sentinel allow FILE / unallow FILE|SHA256      record / undo a false positive (exact file, evidence recorded)
+  sentinel allowlist                             list allowlisted files
+  sentinel block FILE                            put a file's exact hash on your blocklist
   sentinel quarantine list | restore SHA256
-  sentinel rules                                 show loaded / skipped YARA rule files
+  sentinel rules [validate FILE --max medium]    show rule files and their status / validate one
   sentinel extract --benign DIR --malicious DIR -o data.npz [--times first_seen.csv]
   sentinel train data.npz... [--split time|random]
 """
@@ -29,9 +31,10 @@ from . import features
 from .scanner import Scanner, SEVERITY, FLAGGED, QUARANTINABLE
 
 HOME = pathlib.Path(os.environ.get("SENTINEL_HOME", pathlib.Path.home() / ".sentinel"))
-COLORS = {"CONFIRMED_MALWARE": "\033[91m", "LIKELY_MALICIOUS": "\033[91m", "SUSPICIOUS": "\033[93m",
-          "POSSIBLE_FALSE_POSITIVE": "\033[96m", "INCONCLUSIVE": "\033[93m", "ERROR": "\033[95m",
-          "SKIPPED": "\033[95m", "NO_THREATS_DETECTED": "\033[92m", "LIKELY_LEGITIMATE": "\033[92m"}
+COLORS = {"CONFIRMED_MALWARE": "\033[91m", "USER_BLOCKED": "\033[91m", "LIKELY_MALICIOUS": "\033[91m",
+          "SUSPICIOUS": "\033[93m", "TEST_FILE": "\033[96m", "POSSIBLE_FALSE_POSITIVE": "\033[96m",
+          "INCONCLUSIVE": "\033[93m", "ERROR": "\033[95m", "SKIPPED": "\033[95m",
+          "NO_THREATS_DETECTED": "\033[92m", "LIKELY_LEGITIMATE": "\033[92m", "ALLOWED_BY_USER": "\033[92m"}
 SCRIPT_EXT = {".ps1", ".bat", ".cmd", ".vbs", ".js", ".jse", ".hta", ".wsf", ".com", ".scr"}
 
 
@@ -60,6 +63,9 @@ def _print_verdict(v, extra=""):
     r = "\033[0m" if c else ""
     ml = f" ml={v.ml_score}" if v.ml_score is not None else ""
     print(f"{c}{v.verdict:<24}{r} {v.path}{extra}  (score={v.score}{ml})")
+    if v.verdict not in ("SKIPPED", "ERROR"):
+        print(f"{'':25}  evidence: {v.strength} | potential severity: {v.severity} | scan: {v.completeness}"
+              + (f" | independent kinds: {', '.join(v.layers)}" if v.layers else ""))
     for reason in v.reasons:
         print(f"{'':25}- {reason}")
 
@@ -185,11 +191,44 @@ def cmd_explain(a):
 
 
 def _add_hash(listname, file):
+    """Blocklist: exact hash of the file as it is now."""
     HOME.mkdir(parents=True, exist_ok=True)
     h = hashlib.sha256(pathlib.Path(file).read_bytes()).hexdigest()
     with open(HOME / listname, "a", encoding="utf-8") as fh:
         fh.write(f"{h}  # {pathlib.Path(file).name}  {dt.date.today()}\n")
     print(f"added {h} to {HOME / listname}")
+
+
+def cmd_allow(a):
+    """Allowlist exactly the scanned version, recording the evidence you accepted (issue #4)."""
+    from . import allowlist
+    s = Scanner(HOME, quiet_rules=True)
+    v = s.scan_path(pathlib.Path(a.file), verify_signature=True)
+    if v.verdict in ("SKIPPED", "ERROR"):
+        sys.exit(f"can't allowlist: {v.verdict} ({'; '.join(v.reasons)})")
+    try:
+        e = allowlist.add(HOME, v, note=a.note or "")
+    except ValueError as err:
+        sys.exit(str(err))
+    _print_verdict(v)
+    print(f"allowlisted {e['sha256']} with its current evidence: {', '.join(e['accepted_groups']) or 'none'}")
+    print("If NEW evidence appears later (e.g. after a rule update), it will be flagged again.")
+    print(f"Undo with: sentinel unallow {e['sha256']}")
+
+
+def cmd_unallow(a):
+    from . import allowlist
+    target = a.target
+    if len(target) != 64 and pathlib.Path(target).is_file():
+        target = hashlib.sha256(pathlib.Path(target).read_bytes()).hexdigest()
+    print("removed" if allowlist.remove(HOME, target) else "not on the allowlist", target)
+
+
+def cmd_allowlist(a):
+    from . import allowlist
+    for e in allowlist.load(HOME).values():
+        tag = "legacy" if e.get("legacy") else (e.get("added") or "")[:10]
+        print(f"{e['sha256']}  {tag:<10}  {e.get('name', '')}  accepted: {', '.join(e.get('accepted_groups') or []) or '-'}")
 
 
 def cmd_quarantine(a):
@@ -208,14 +247,23 @@ def cmd_quarantine(a):
 
 
 def cmd_rules(a):
-    from .signatures import SignatureEngine
+    from .signatures import SignatureEngine, validate_rule_file
+    if getattr(a, "action", None) == "validate":
+        e = validate_rule_file(HOME, pathlib.Path(a.file), a.max, a.note or "")
+        print(f"validated {a.file}: its rules may now claim up to '{e['max_confidence']}' confidence.")
+        print("Only do this for rule files you've reviewed AND tested against legitimate software.")
+        print("Editing the file changes its hash and removes the validation.")
+        return
     e = SignatureEngine(HOME, quiet=True)
-    print(f"loaded {len(e.loaded)} rule file(s):")
-    for f in e.loaded:
-        print(f"  {f}")
+    print(f"loaded {len(e.files)} rule file(s):")
+    for f in e.files:
+        status = "bundled" if f.origin == "bundled" else (
+            f"validated, max {f.max_confidence}" if f.validated else "NOT validated: capped at low")
+        print(f"  [{status}] {f.path}")
     for s in e.skipped:
-        print(f"  SKIPPED {s}")
+        print(f"  [FAILED TO COMPILE, NOT USED] {s}")
     print(f"add your own or community rules to: {HOME / 'rules'}")
+    print("validate a reviewed rule file with: sentinel rules validate FILE --max medium")
 
 
 def cmd_extract(a):
@@ -309,8 +357,11 @@ def main(argv=None):
     ex.add_argument("--llm-model"); ex.add_argument("--think", action="store_true", help="deep reasoning (slower)")
     ex.set_defaults(fn=cmd_explain)
 
-    al = sub.add_parser("allow", help="mark a file as a false positive"); al.add_argument("file")
-    al.set_defaults(fn=lambda a: _add_hash("allowlist.txt", a.file))
+    al = sub.add_parser("allow", help="mark a file as a false positive (records its current evidence)")
+    al.add_argument("file"); al.add_argument("--note"); al.set_defaults(fn=cmd_allow)
+    ua = sub.add_parser("unallow", help="remove a file or SHA-256 from the allowlist")
+    ua.add_argument("target"); ua.set_defaults(fn=cmd_unallow)
+    sub.add_parser("allowlist", help="list allowlisted files").set_defaults(fn=cmd_allowlist)
     bl = sub.add_parser("block", help="mark a file as malware"); bl.add_argument("file")
     bl.set_defaults(fn=lambda a: _add_hash("blocklist.txt", a.file))
 
@@ -318,7 +369,12 @@ def main(argv=None):
     q.add_argument("action", choices=["list", "restore"]); q.add_argument("sha256", nargs="?")
     q.add_argument("--to", help="restore to a different path"); q.set_defaults(fn=cmd_quarantine)
 
-    sub.add_parser("rules", help="show loaded YARA rules").set_defaults(fn=cmd_rules)
+    r = sub.add_parser("rules", help="show loaded YARA rules, or validate a reviewed rule file")
+    r.add_argument("action", nargs="?", choices=["list", "validate"], default="list")
+    r.add_argument("file", nargs="?")
+    r.add_argument("--max", choices=["low", "medium", "high"], default="medium",
+                   help="highest confidence the file's rules may claim")
+    r.add_argument("--note"); r.set_defaults(fn=cmd_rules)
 
     e = sub.add_parser("extract", help="extract training features from labelled folders")
     e.add_argument("--benign"); e.add_argument("--malicious"); e.add_argument("-o", "--output", required=True)

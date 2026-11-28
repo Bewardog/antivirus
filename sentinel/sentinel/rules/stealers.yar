@@ -7,8 +7,9 @@
 rule Stealer_AppBound_Encryption_Bypass
 {
     meta:
-        description = "Targets Chrome App-Bound Encryption (v20 key / elevation service / remote debugging) across several browsers"
+        description = "Contains Chrome App-Bound Encryption bypass indicators (v20 key / elevation service / remote debugging) for several browsers"
         family = "infostealer"
+        group = "infostealer"
         confidence = "medium"
     strings:
         $k1 = "app_bound_encrypted_key" ascii wide
@@ -32,8 +33,9 @@ rule Stealer_AppBound_Encryption_Bypass
 rule Stealer_Multi_Browser_Credential_Sweep
 {
     meta:
-        description = "References credential stores of 4+ different browsers (browser-migration tools can do this too)"
+        description = "Contains references to credential stores of 4+ different browsers (browser-migration tools can too)"
         family = "infostealer"
+        group = "infostealer"
         confidence = "low"
     strings:
         $p1 = "Google\\Chrome\\User Data" ascii wide nocase
@@ -53,8 +55,9 @@ rule Stealer_Multi_Browser_Credential_Sweep
 rule Stealer_Session_Token_Targets
 {
     meta:
-        description = "Collects Discord/Telegram session data together with browser credential stores"
+        description = "Contains references to Discord/Telegram/Steam session data together with browser credential stores"
         family = "infostealer"
+        group = "infostealer"
         confidence = "low"
     strings:
         $t1 = "discord\\Local Storage\\leveldb" ascii wide nocase

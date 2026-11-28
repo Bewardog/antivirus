@@ -1,8 +1,12 @@
 """Trust / reputation layer.
 
-Trust is EVIDENCE OF LEGITIMACY, not an override (v0.3 change). A trusted file
-with strong malicious evidence is reported as SUSPICIOUS (possible compromised
-or supply-chain software); see scanner.py.
+Trust is CONTEXT, not an override. It can explain away weak evidence, but strong
+or confirmed evidence keeps its verdict regardless of who signed the file
+(issue #4); see scanner.py.
+
+Signature states are kept distinct (issue #7): only a signature that is present
+but no longer matches the file (HashMismatch) counts as evidence. Unsigned,
+unsupported file types and failed verifications do not.
 
 Signature verification:
   * Windows: PowerShell Get-AuthenticodeSignature -> WinVerifyTrust. This also
@@ -31,9 +35,23 @@ DEFAULT_TRUSTED_PUBLISHERS = {
 }
 
 
+# Signature states (0.5, issue #7). Only INVALID counts as evidence against a file.
+TRUSTED_SIGNER = "trusted_signer"          # valid signature, publisher on the trusted list
+SIGNED_UNTRUSTED = "signed_untrusted"      # valid signature, publisher not on the list
+UNTRUSTED_CHAIN = "untrusted_chain"        # signed, but chains to a root Windows doesn't trust
+INVALID = "invalid_signature"              # signature present but file was modified (HashMismatch)
+NOT_SIGNED = "not_signed"
+UNSUPPORTED = "unsupported_format"         # file type can't carry Authenticode (.bat, .py, .lnk, .txt ...)
+UNAVAILABLE = "unavailable"                # verification couldn't run or errored
+UNCHECKED = "unchecked"                    # not attempted (e.g. no evidence, to save time)
+
+COUNTS_AS_EVIDENCE = {INVALID}
+TRUSTED = {TRUSTED_SIGNER}
+
+
 @dataclass
 class TrustResult:
-    level: str          # allowlisted | trusted_signer | signed_untrusted | invalid_signature | none | unchecked
+    level: str
     detail: str = ""
     publisher: str = ""
 
@@ -83,6 +101,35 @@ _PS = ("$s = Get-AuthenticodeSignature -LiteralPath $env:SENTINEL_TARGET; "
        "| ConvertTo-Json -Compress")
 
 
+def map_windows_status(status: str, subject: str, trusted: set[str], is_os: bool = False,
+                       message: str = "") -> TrustResult:
+    """Map Get-AuthenticodeSignature's Status to a TrustResult. Pure function, so it's unit-tested."""
+    if status == "NotSigned":
+        return TrustResult(NOT_SIGNED, "not signed")
+    if status in ("NotSupportedFileFormat", "Incompatible"):
+        return TrustResult(UNSUPPORTED, "file type can't carry a digital signature")
+    if status == "HashMismatch":
+        return TrustResult(INVALID, "signature present but the file was modified after signing")
+    if status == "NotTrusted":
+        return TrustResult(UNTRUSTED_CHAIN, "signed, but the certificate chain isn't trusted by Windows")
+    if status != "Valid":
+        # UnknownError and anything new: verification failed, which is not evidence of tampering
+        return TrustResult(UNAVAILABLE, f"signature couldn't be verified ({status or 'no status'}"
+                           + (f": {message[:80]}" if message else "") + ")")
+    pub = publisher_matches(subject, trusted)
+    parts = parse_dn(subject)
+    name = parts.get("O") or parts.get("CN", "")
+    if pub:
+        return TrustResult(TRUSTED_SIGNER, f"valid signature by {pub}" + (" (Windows OS file)" if is_os else ""), pub)
+    return TrustResult(SIGNED_UNTRUSTED, f"valid signature by {name!r} (not on trusted list)", name)
+
+
+_PS = ("$s = Get-AuthenticodeSignature -LiteralPath $env:SENTINEL_TARGET; "
+       "[pscustomobject]@{Status=[string]$s.Status; Message=[string]$s.StatusMessage; "
+       "Subject=[string]$s.SignerCertificate.Subject; IsOS=[bool]$s.IsOSBinary} "
+       "| ConvertTo-Json -Compress")
+
+
 def _check_windows(path: pathlib.Path, trusted: set[str]) -> TrustResult:
     env = dict(os.environ, SENTINEL_TARGET=str(path))  # path via env var, never spliced into the command
     try:
@@ -91,18 +138,9 @@ def _check_windows(path: pathlib.Path, trusted: set[str]) -> TrustResult:
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         info = json.loads(r.stdout)
     except Exception as e:
-        return TrustResult("unchecked", f"signature check failed ({type(e).__name__})")
-    status, subject = info.get("Status", ""), info.get("Subject", "") or ""
-    if status == "NotSigned":
-        return TrustResult("none", "not signed")
-    if status != "Valid":
-        return TrustResult("invalid_signature", f"signature status: {status}")
-    pub = publisher_matches(subject, trusted)
-    name = parse_dn(subject).get("O") or parse_dn(subject).get("CN", "")
-    if pub:
-        return TrustResult("trusted_signer", f"valid signature by {pub}"
-                           + (" (Windows OS file)" if info.get("IsOS") else ""), pub)
-    return TrustResult("signed_untrusted", f"valid signature by {name!r} (not on trusted list)", name)
+        return TrustResult(UNAVAILABLE, f"signature check failed to run ({type(e).__name__})")
+    return map_windows_status(info.get("Status", ""), info.get("Subject", "") or "", trusted,
+                              bool(info.get("IsOS")), info.get("Message", "") or "")
 
 
 # ---------------------------------------------------------------- signify fallback
@@ -110,28 +148,29 @@ def _check_signify(data: bytes, trusted: set[str]) -> TrustResult:
     try:
         from signify.authenticode import SignedPEFile  # type: ignore
     except Exception:
-        return TrustResult("unchecked", "signature not verified (signify unavailable on this system)")
+        return TrustResult(UNAVAILABLE, "signature not verified (signify unavailable on this system)")
     try:
         spe = SignedPEFile(io.BytesIO(data))
         _, err = spe.explain_verify()
         if err is not None:
-            return TrustResult("invalid_signature", f"signature invalid: {str(err)[:100]}")
+            return TrustResult(INVALID, f"signature invalid: {str(err)[:100]}")
         for sd in spe.signed_datas:
             for cert in sd.certificates:
                 pub = publisher_matches(cert.subject.dn, trusted)
                 if pub and cert.serial_number == sd.signer_info.serial_number:
-                    return TrustResult("trusted_signer", f"valid signature by {pub}", pub)
-        return TrustResult("signed_untrusted", "valid signature, publisher not on trusted list")
+                    return TrustResult(TRUSTED_SIGNER, f"valid signature by {pub}", pub)
+        return TrustResult(SIGNED_UNTRUSTED, "valid signature, publisher not on trusted list")
     except Exception as e:
-        return TrustResult("none", f"no verifiable embedded signature ({type(e).__name__})")
+        return TrustResult(UNAVAILABLE, f"embedded signature couldn't be parsed ({type(e).__name__})")
 
 
-def evaluate(sha256: str, path: pathlib.Path | None, data: bytes, has_sig_blob: bool,
-             allowlist: set[str], trusted: set[str] = DEFAULT_TRUSTED_PUBLISHERS) -> TrustResult:
-    if sha256 in allowlist:
-        return TrustResult("allowlisted", "you marked this file as safe (allowlist)")
+def evaluate(path: pathlib.Path | None, data: bytes, has_sig_blob: bool, is_pe: bool,
+             trusted: set[str] = DEFAULT_TRUSTED_PUBLISHERS) -> TrustResult:
+    """Signature verification only. The user's allowlist is handled separately (scanner.py)."""
     if sys.platform == "win32" and path is not None:
-        return _check_windows(path, trusted)   # also catches catalog signatures
+        return _check_windows(path, trusted)   # also catches catalog signatures and scripts
     if has_sig_blob:
         return _check_signify(data, trusted)
-    return TrustResult("none", "not signed")
+    if not is_pe:
+        return TrustResult(UNSUPPORTED, "not an executable; embedded signatures can't be checked on this system")
+    return TrustResult(NOT_SIGNED, "no embedded signature")

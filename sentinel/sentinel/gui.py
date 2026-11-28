@@ -108,7 +108,7 @@ class App:
         self.think = tk.BooleanVar(value=False)
         ttk.Checkbutton(cfg, text="Deep reasoning (slower)", variable=self.think).pack(side="left", padx=(0, 16))
         ttk.Label(cfg, text="VirusTotal API key (optional, not saved):").pack(side="left")
-        self.vtkey = ttk.Entry(cfg, width=30, show="*"); self.vtkey.pack(side="left", padx=4)
+        self.vtkey = ttk.Entry(cfg, width=22, show="*"); self.vtkey.pack(side="left", padx=4)
         if os.environ.get("VT_API_KEY"):
             self.vtkey.insert(0, os.environ["VT_API_KEY"])
         self.show_clean = tk.BooleanVar(value=False)

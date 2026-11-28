@@ -49,6 +49,9 @@ class App:
         self.busy = False
         self.cancel = threading.Event()
         self.scanner: Scanner | None = None
+        self.notes: dict[str, str] = {}
+        self.contexts: dict[str, list] = {}
+        self.sweep_coverage: dict[str, str] = {}
 
         top = ttk.Frame(root, padding=(14, 10)); top.pack(fill="x")
         ttk.Label(top, text="Sentinel", font=("Segoe UI", 22, "bold")).pack(side="left")
@@ -135,6 +138,10 @@ class App:
                     self.status.set(payload)
                 elif kind == "refresh":
                     self.show_detail()
+                elif kind == "note":
+                    where, note, what = payload
+                    iid = self.tree.insert("", "end", values=("NOT SCANNED", "", where, what), tags=("INCONCLUSIVE",))
+                    self.notes[iid] = note
                 elif kind == "error":
                     messagebox.showerror(*payload)
                 elif kind == "quarantined":
@@ -204,16 +211,23 @@ class App:
 
     def quick_scan(self):
         self.clear()
+        self.contexts = {}
 
         def job():
-            from .sweep import sweep
+            from .sweep import sweep, context_for
             s = self.get_scanner()
             self.q.put(("status", "Checking running programs and auto-start entries..."))
-            for item, v, note in sweep(s, log=lambda m: self.q.put(("status", m.strip()))):
-                if self.cancel.is_set():
-                    return
-                if v is not None:
-                    self.q.put(("result", (v, f"{item.source}: {item.name}"[:60])))
+
+            def on_entry(e):
+                if e.verdict is not None:
+                    self.contexts[e.verdict.path] = context_for(e)
+                    self.q.put(("result", (e.verdict, e.label[:60])))
+                else:
+                    self.q.put(("note", (e.label[:60], e.note, str(e.target.path or e.target.text))))
+            rep = sweep(s, log=lambda m: self.q.put(("status", m.strip())), on_entry=on_entry, cancel=self.cancel)
+            self.sweep_coverage = rep.collectors
+            if rep.canceled:
+                return
             up = pathlib.Path(os.environ.get("USERPROFILE", pathlib.Path.home()))
             for d in (up / "Downloads", up / "Desktop", pathlib.Path(os.environ.get("TEMP", "/tmp"))):
                 if d.is_dir():
@@ -237,6 +251,11 @@ class App:
         self.detail.insert("end", text); self.detail.configure(state="disabled")
 
     def show_detail(self):
+        sel = self.tree.selection()
+        if sel and sel[0] in self.notes:
+            for b in self.act_buttons.values():
+                b.configure(state="disabled")
+            self.set_detail("NOT SCANNED\n\n" + self.notes[sel[0]]); return
         v = self.selected()
         for k, b in self.act_buttons.items():
             ok = v is not None and bool(v.sha256)

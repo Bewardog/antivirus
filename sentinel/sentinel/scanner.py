@@ -101,6 +101,15 @@ class Verdict:
         return asdict(self)
 
 
+def _has_signify() -> bool:
+    try:
+        import importlib
+        importlib.import_module("signify.authenticode")
+        return True
+    except Exception:
+        return False
+
+
 class Scanner:
     def __init__(self, home: pathlib.Path, model_dir: pathlib.Path | None = None,
                  trusted_publishers: set[str] | None = None, quiet_rules: bool = False):
@@ -117,6 +126,18 @@ class Scanner:
         self.publishers = trusted_publishers or trust.DEFAULT_TRUSTED_PUBLISHERS
 
     check_all_signatures = False
+
+    def engine_health(self) -> dict[str, str]:
+        """Which detection engines are available right now (issue #8)."""
+        import sys
+        sig = ("Windows Authenticode (Get-AuthenticodeSignature)" if sys.platform == "win32" else
+               "embedded signatures only (signify)" if _has_signify() else
+               "unavailable on this system (signatures are not verified)")
+        return {"yara": self.sigs.status(),
+                "ml": "available" if self.model else f"unavailable: {self.model_problem or 'no trained model yet'}",
+                "heuristics": "available", "signature check": sig,
+                "virustotal": "only when requested (hash lookup)",
+                "behaviour / memory analysis": "not performed by Sentinel"}
 
     # ------------------------------------------------------------------ helpers
     @staticmethod

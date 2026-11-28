@@ -116,7 +116,7 @@ def cmd_scan(a):
     s = _scanner(a)
     if a.cloud:
         print("[note] --cloud: SHA-256 hashes of FLAGGED files are sent to VirusTotal", file=sys.stderr)
-    counts, results = {}, []
+    counts, results, partial = {}, [], 0
     for f in _iter_files(a.paths, a.exe_only):
         v = s.scan_path(f)
         if a.cloud and v.verdict in FLAGGED:
@@ -126,6 +126,7 @@ def cmd_scan(a):
             elif c:
                 v.reasons.append(f"VirusTotal: {c.get('note') or c.get('error')}")
         counts[v.verdict] = counts.get(v.verdict, 0) + 1
+        partial += v.completeness != "complete"
         if a.json:
             results.append(v.to_dict()); continue
         if v.verdict not in ("NO_THREATS_DETECTED", "LIKELY_LEGITIMATE") or a.verbose:
@@ -134,37 +135,50 @@ def cmd_scan(a):
                 _explain(v, a.llm_model, a.think)
             _maybe_quarantine(v, a)
     if a.json:
-        print(json.dumps(results, indent=2))
+        print(json.dumps({"engines": s.engine_health(), "results": results}, indent=2))
     else:
         _summary(counts)
+        if partial:
+            print(f"{partial} file(s) were analysed with reduced coverage (an engine below was unavailable or failed).")
+        print("engines: " + "; ".join(f"{k}: {v}" for k, v in s.engine_health().items()))
+        print("No threats detected is not proof of safety.")
 
 
 def cmd_sweep(a, extra_paths=()):
     from .sweep import sweep
     s = _scanner(a)
-    print("checking running processes and auto-start locations:")
+    print("checking running programs and auto-start locations (files on disk; memory is not inspected):")
     counts = {}
-    for item, v, note in sweep(s):
+
+    def show(e):
+        v = e.verdict
         if v is None:
-            if a.verbose or "missing" in note:
-                print(f"{'NOTE':<24} [{item.source}] {item.name}: {note}\n{'':25}  {item.command[:150]}")
-            continue
+            counts["NOT_SCANNED"] = counts.get("NOT_SCANNED", 0) + 1
+            print(f"{'NOT SCANNED':<24} [{e.label}]\n{'':25}- {e.note}")
+            return
         counts[v.verdict] = counts.get(v.verdict, 0) + 1
-        if v.verdict in FLAGGED or a.verbose:
-            _print_verdict(v, f"   [{item.source}: {item.name}]")
+        if v.verdict in FLAGGED or v.verdict in ("SKIPPED", "ERROR") or a.verbose:
+            _print_verdict(v, f"   [{e.label}]")
             if a.explain and v.verdict in FLAGGED:
                 _explain(v, a.llm_model, a.think)
+
+    rep = sweep(s, on_entry=show)
     for p in extra_paths:
         if p.is_dir():
             print(f"scanning {p} (executables and scripts)")
             for f in _iter_files([p], exe_only=True):
                 v = s.scan_path(f)
                 counts[v.verdict] = counts.get(v.verdict, 0) + 1
-                if v.verdict in FLAGGED or a.verbose:
+                if v.verdict in FLAGGED or v.verdict in ("SKIPPED", "ERROR") or a.verbose:
                     _print_verdict(v)
                     if a.explain and v.verdict in FLAGGED:
                         _explain(v, a.llm_model, a.think)
-    _summary(counts)
+    print("coverage:")
+    for k, st in rep.collectors.items():
+        print(f"  {k}: {st}")
+    order = [k for k in SEVERITY if k in counts] + (["NOT_SCANNED"] if "NOT_SCANNED" in counts else [])
+    print("summary: " + ", ".join(f"{k}={counts[k]}" for k in order))
+    print("No threats detected is not proof of safety; see coverage above.")
 
 
 def cmd_quick(a):

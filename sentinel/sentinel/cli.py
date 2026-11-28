@@ -267,10 +267,21 @@ def cmd_quarantine(a):
 def cmd_rules(a):
     from .signatures import SignatureEngine, validate_rule_file
     if getattr(a, "action", None) == "validate":
-        e = validate_rule_file(HOME, pathlib.Path(a.file), a.max, a.note or "")
+        if not a.file:
+            print("usage: sentinel rules validate FILE --max low|medium|high --evidence REPORT", file=sys.stderr)
+            return 2
+        try:
+            e = validate_rule_file(HOME, pathlib.Path(a.file), a.max,
+                                   pathlib.Path(a.evidence) if a.evidence else None, a.note or "")
+        except (OSError, ValueError) as err:
+            print(f"not validated: {err}", file=sys.stderr)
+            return 2
+        except Exception as err:     # compile error from yara_x
+            print(f"not validated: the rule file doesn't compile ({str(err).splitlines()[0][:150]})", file=sys.stderr)
+            return 2
         print(f"validated {a.file}: its rules may now claim up to '{e['max_confidence']}' confidence.")
-        print("Only do this for rule files you've reviewed AND tested against legitimate software.")
-        print("Editing the file changes its hash and removes the validation.")
+        print("Imported rules never produce CONFIRMED MALWARE on their own, and all imported rules")
+        print("together count as one piece of evidence. Editing the rule file or the report removes the validation.")
         return
     e = SignatureEngine(HOME, quiet=True)
     print(f"loaded {len(e.files)} rule file(s):")
@@ -280,6 +291,8 @@ def cmd_rules(a):
         print(f"  [{status}] {f.path}")
     for s in e.skipped:
         print(f"  [FAILED TO COMPILE, NOT USED] {s}")
+    for s in e.problems:
+        print(f"  [PROBLEM] {s}")
     print(f"add your own or community rules to: {HOME / 'rules'}")
     print("validate a reviewed rule file with: sentinel rules validate FILE --max medium")
 
@@ -447,6 +460,7 @@ def main(argv=None):
     r.add_argument("file", nargs="?")
     r.add_argument("--max", choices=["low", "medium", "high"], default="medium",
                    help="highest confidence the file's rules may claim")
+    r.add_argument("--evidence", help="your written test report (required for medium/high)")
     r.add_argument("--note"); r.set_defaults(fn=cmd_rules)
 
     e = sub.add_parser("extract", help="extract training features from labelled folders")
@@ -472,7 +486,11 @@ def main(argv=None):
     a = p.parse_args(argv)
     if a.cmd == "quarantine" and a.action == "restore" and not a.sha256:
         p.error("restore needs the operation id (or SHA-256) shown by `sentinel quarantine list`")
-    a.fn(a)
+    if a.cmd == "rules" and a.action == "validate" and not a.file:
+        p.error("usage: sentinel rules validate FILE --max low|medium|high --evidence REPORT")
+    rc = a.fn(a)
+    if isinstance(rc, int) and rc:
+        sys.exit(rc)
 
 
 if __name__ == "__main__":

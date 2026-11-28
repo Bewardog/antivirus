@@ -8,18 +8,25 @@ Rule sources (all *.yar / *.yara files, recursively):
   2. your rules:             ~/.sentinel/rules/        (or $SENTINEL_HOME/rules)
   3. extra folders:          $SENTINEL_RULES           (separate several with ;)
 
-Provenance and confidence (issue #5)
+Provenance and confidence (issue #5, tightened in 0.5.1)
   A rule's own `meta: confidence` is only trusted for bundled rules. For any
-  other rule file, confidence is capped at "low" unless that exact file (by
-  SHA-256) has been validated with `sentinel rules validate FILE --max medium|high`.
-  Editing a validated file changes its hash and drops it back to "low".
-  So an imported community pack can add evidence, but it can never by itself
-  produce CONFIRMED MALWARE or make quarantine available.
+  other ("imported") rule file, confidence is capped at "low" unless that exact
+  file (by SHA-256) has been validated with
+      sentinel rules validate FILE --max medium|high --evidence REPORT
+  where REPORT is your written record of how you tested it (which known-bad
+  samples it matched, and that it flagged nothing on clean files). A note alone
+  is not enough. Editing either file changes its hash and drops the rules back
+  to "low". Malformed registry entries fail closed to "low" and are reported.
+
+  Imported rules can NEVER produce CONFIRMED MALWARE on their own, even when
+  validated "high" (that's reserved for bundled, tested rules). All imported
+  rules share ONE correlation group, so several imported rules matching the same
+  file count once, not once each.
 
 Correlation (issue #1)
   Bundled rules declare `meta: group`. Findings in the same group are the same
-  underlying evidence and are only counted once (see scanner.py). Rules from
-  other sources get their own group per rule.
+  underlying evidence and are only counted once (see scanner.py). All imported
+  rules are in the single group "imported-rules".
 """
 from __future__ import annotations
 
@@ -48,6 +55,14 @@ class SigHit:
     group: str           # correlation group
     rule_file: str
     validated: bool
+    ref: str = ""        # Sentinel-generated reference (safe to show the AI; rule names may not be)
+
+    @property
+    def imported(self) -> bool:
+        return self.source != "bundled"
+
+
+IMPORTED_GROUP = "imported-rules"
 
 
 @dataclass
@@ -64,6 +79,7 @@ class RuleFile:
 class ScanResult:
     hits: list[SigHit] = field(default_factory=list)
     error: str | None = None
+    code: str = "completed"     # completed | unavailable | failed | timeout
 
 
 def load_hashes(path: pathlib.Path | None) -> set[str]:
@@ -91,29 +107,67 @@ def _registry_path(home: pathlib.Path) -> pathlib.Path:
     return home / "validated_rules.json"
 
 
-def load_registry(home: pathlib.Path | None) -> dict:
+def load_registry(home: pathlib.Path | None, problems: list[str] | None = None) -> dict:
+    """Validated-rule registry. Malformed entries are dropped (fail closed to "low") and reported."""
     if home is None or not _registry_path(home).exists():
         return {}
     try:
         data = json.loads(_registry_path(home).read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+    except (OSError, ValueError) as e:
+        if problems is not None:
+            problems.append(f"validated_rules.json is unreadable ({type(e).__name__}); all imported rules capped at low")
         return {}
+    if not isinstance(data, dict):
+        if problems is not None:
+            problems.append("validated_rules.json is malformed; all imported rules capped at low")
+        return {}
+    good = {}
+    for sha, e in data.items():
+        ok = (isinstance(e, dict) and isinstance(sha, str) and len(sha) == 64
+              and e.get("max_confidence") in CONF_ORDER
+              and (e["max_confidence"] == "low" or (isinstance(e.get("evidence_sha256"), str)
+                                                    and len(e["evidence_sha256"]) == 64)))
+        if ok:
+            good[sha] = e
+        elif problems is not None:
+            name = e.get("file", sha[:12]) if isinstance(e, dict) else str(sha)[:12]
+            problems.append(f"validation entry for {name} is malformed or has no test evidence; treated as low")
+    return good
 
 
-def validate_rule_file(home: pathlib.Path, rule_file: pathlib.Path, max_confidence: str, note: str = "") -> dict:
-    """Record that YOU reviewed and tested this exact rule file."""
+def _atomic_write(p: pathlib.Path, text: str) -> None:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + f".{os.getpid()}.tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, p)
+
+
+def validate_rule_file(home: pathlib.Path, rule_file: pathlib.Path, max_confidence: str,
+                       evidence: pathlib.Path | None = None, note: str = "") -> dict:
+    """Record that YOU tested this exact rule file. medium/high need a written test report."""
     if max_confidence not in CONF_ORDER:
         raise ValueError("max_confidence must be low, medium or high")
     src = rule_file.read_bytes()
     yara_x.compile(src.decode("utf-8", errors="ignore"))  # must compile
+    entry = {"file": rule_file.name, "max_confidence": max_confidence,
+             "validated_at": dt.datetime.now().isoformat(timespec="seconds"), "note": note}
+    if max_confidence != "low":
+        if evidence is None:
+            raise ValueError("raising an imported rule above 'low' needs --evidence REPORT: a file describing which "
+                             "known-bad samples it matched and that it flagged nothing on clean files")
+        ev = pathlib.Path(evidence).read_bytes()
+        if len(ev.strip()) < 20:
+            raise ValueError("the evidence report is empty; describe how the rule was tested")
+        entry.update(evidence_file=str(pathlib.Path(evidence).absolute()),
+                     evidence_sha256=hashlib.sha256(ev).hexdigest(),
+                     evidence_summary=ev.decode("utf-8", "replace").strip().splitlines()[0][:200])
     reg = load_registry(home)
-    sha = hashlib.sha256(src).hexdigest()
-    reg[sha] = {"file": rule_file.name, "max_confidence": max_confidence,
-                "validated_at": dt.datetime.now().isoformat(timespec="seconds"), "note": note}
-    home.mkdir(parents=True, exist_ok=True)
-    _registry_path(home).write_text(json.dumps(reg, indent=2), encoding="utf-8")
-    return reg[sha]
+    reg[hashlib.sha256(src).hexdigest()] = entry
+    _atomic_write(_registry_path(home), json.dumps(reg, indent=2))
+    return entry
 
 
 class SignatureEngine:
@@ -121,7 +175,8 @@ class SignatureEngine:
         self.files: list[RuleFile] = []
         self.skipped: list[str] = []
         self.by_ns: dict[str, RuleFile] = {}
-        registry = load_registry(home)
+        self.problems: list[str] = []
+        registry = load_registry(home, self.problems)
         compiler = yara_x.Compiler()
         n = 0
         for origin, d in rule_dirs(home):
@@ -140,6 +195,14 @@ class SignatureEngine:
                     rf = RuleFile(str(f), origin, sha, True, "high")
                 else:
                     entry = registry.get(sha)
+                    if entry and entry["max_confidence"] != "low":
+                        try:   # the test report must still exist unchanged
+                            ev = pathlib.Path(entry.get("evidence_file", "")).read_bytes()
+                            if hashlib.sha256(ev).hexdigest() != entry["evidence_sha256"]:
+                                raise ValueError("changed")
+                        except (OSError, ValueError):
+                            self.problems.append(f"test report for {f.name} is missing or changed; treated as low")
+                            entry = None
                     rf = RuleFile(str(f), origin, sha, entry is not None,
                                   entry["max_confidence"] if entry else "low")
                 rf.namespace = f"{origin}_{n}"; n += 1
@@ -156,12 +219,19 @@ class SignatureEngine:
     def loaded(self) -> list[str]:
         return [f.path for f in self.files]
 
+    def status_code(self) -> str:
+        if self.rules is None:
+            return "unavailable"
+        return "partial" if (self.skipped or self.problems) else "completed"
+
     def status(self) -> str:
         if self.rules is None:
             return "unavailable: no rule files loaded"
         s = f"completed ({len(self.files)} rule files)"
         if self.skipped:
             s += f"; {len(self.skipped)} rule file(s) failed to compile and were NOT used"
+        if self.problems:
+            s += "; " + "; ".join(self.problems[:3])
         return s
 
     def scan(self, data: bytes) -> list[SigHit]:
@@ -169,13 +239,14 @@ class SignatureEngine:
 
     def scan_ex(self, data: bytes) -> ScanResult:
         if self.rules is None:
-            return ScanResult(error="no rules loaded")
+            return ScanResult(error="unavailable: no rule files loaded", code="unavailable")
         sc = yara_x.Scanner(self.rules)
         sc.set_timeout(30)
         out = ScanResult()
         try:
             matches = sc.scan(data).matching_rules
         except Exception as e:  # timeout or engine error: report, never treat as clean
+            out.code = "timeout" if "timeout" in type(e).__name__.lower() or "timed out" in str(e).lower() else "failed"
             out.error = f"rule scan failed ({type(e).__name__}: {str(e)[:80]})"
             return out
         for m in matches:
@@ -187,14 +258,13 @@ class SignatureEngine:
             cap = rf.max_confidence if rf else "low"
             eff = declared if CONF_ORDER[declared] <= CONF_ORDER[cap] else cap
             bundled = rf is not None and rf.origin == "bundled"
-            group = str(meta.get("group", "")) if bundled else ""
-            if not group:
-                group = f"rule:{m.namespace}:{m.identifier}"
+            group = (str(meta.get("group", "")) or f"rule:{m.namespace}:{m.identifier}") if bundled else IMPORTED_GROUP
             out.hits.append(SigHit(
                 rule=m.identifier, confidence=eff, declared=declared,
                 family=str(meta.get("family", "generic"))[:60],
                 description=str(meta.get("description", ""))[:200],
                 source=rf.origin if rf else "user", group=group,
                 rule_file=pathlib.Path(rf.path).name if rf else "?",
-                validated=bool(rf and rf.validated)))
+                validated=bool(rf and rf.validated),
+                ref=(f"bundled:{m.identifier}" if bundled else f"imported-rule-{len(out.hits) + 1}")))
         return out

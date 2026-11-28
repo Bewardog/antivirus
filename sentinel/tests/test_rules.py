@@ -65,7 +65,7 @@ class OwnFiles(Base):
             with self.subTest(file=f.name):
                 v = s.scan_path(f)
                 self.assertEqual(v.verdict, "SKIPPED")
-                self.assertIn("Sentinel's own files", v.reasons[0])
+                self.assertIn("Sentinel's own", v.reasons[0])
 
     def test_other_files_with_same_content_are_still_scanned(self):
         copy = self.write("helpers_copy.py", (ROOT / "tests" / "helpers.py").read_bytes())
@@ -91,16 +91,60 @@ class ImportedRuleProvenance(Base):
         self.assertNotIn(v.verdict, S.QUARANTINABLE)
         self.assertEqual(v.verdict, "INCONCLUSIVE")
 
-    def test_validated_rule_keeps_its_confidence_until_edited(self):
+    def report(self, text="Matched 12 known samples of family X; 0 hits on 18,000 clean files."):
+        r = self.home / "report.txt"; r.write_text(text)
+        return r
+
+    def test_validated_rule_keeps_its_confidence_until_edited_but_never_confirms(self):
         p = self.add_rule(self.HIGH)
-        validate_rule_file(self.home, p, "high")
-        self.assertEqual(self.scanner().scan_bytes(b"..zzqq-marker..").verdict, "CONFIRMED_MALWARE")
+        validate_rule_file(self.home, p, "high", self.report())
+        v = self.scanner().scan_bytes(b"..zzqq-marker..")
+        self.assertEqual(v.findings[0]["points"], 3)
+        self.assertNotEqual(v.verdict, "CONFIRMED_MALWARE")              # 0.5.1: imported rules never confirm
+        self.assertNotIn(v.verdict, S.QUARANTINABLE)
         p.write_text(self.HIGH + "\n// edited")            # changes the hash
         self.assertEqual(self.scanner().scan_bytes(b"..zzqq-marker..").verdict, "INCONCLUSIVE")
 
+    def test_promotion_needs_a_test_report(self):
+        p = self.add_rule(self.HIGH)
+        with self.assertRaises(ValueError):
+            validate_rule_file(self.home, p, "high")
+        with self.assertRaises(ValueError):
+            validate_rule_file(self.home, p, "high", self.report("ok"))     # empty-ish report
+        validate_rule_file(self.home, p, "low")                             # low needs none
+
+    def test_changed_or_missing_report_drops_back_to_low(self):
+        p = self.add_rule(self.HIGH)
+        r = self.report()
+        validate_rule_file(self.home, p, "high", r)
+        r.write_text("rewritten later")
+        s = self.scanner()
+        self.assertEqual(s.scan_bytes(b"..zzqq-marker..").findings[0]["points"], 1)
+        self.assertTrue(s.sigs.problems)
+        self.assertEqual(s.sigs.status_code(), "partial")
+
+    def test_malformed_registry_fails_closed(self):
+        p = self.add_rule(self.HIGH)
+        import hashlib, json
+        (self.home / "validated_rules.json").write_text(json.dumps(
+            {hashlib.sha256(p.read_bytes()).hexdigest(): {"file": "community.yar", "max_confidence": "HIGHEST"}}))
+        s = self.scanner()
+        v = s.scan_bytes(b"..zzqq-marker..")
+        self.assertEqual(v.findings[0]["points"], 1)
+        self.assertTrue(any("malformed" in x for x in s.sigs.problems))
+        (self.home / "validated_rules.json").write_text("[1, 2")
+        self.assertEqual(self.scanner().scan_bytes(b"..zzqq-marker..").findings[0]["points"], 1)
+
+    def test_many_imported_rules_count_once(self):
+        rules = "\n".join(f'rule r{i} {{ strings: $a = "zzqq-marker" condition: $a }}' for i in range(6))
+        self.add_rule(rules)
+        v = self.scanner().scan_bytes(b"..zzqq-marker..")
+        self.assertEqual(sum(1 for f in v.findings if f["counted"]), 1)
+        self.assertEqual(v.verdict, "INCONCLUSIVE")                       # not SUSPICIOUS
+
     def test_validation_cap_limits_claims(self):
         p = self.add_rule(self.HIGH)
-        validate_rule_file(self.home, p, "medium")
+        validate_rule_file(self.home, p, "medium", self.report())
         v = self.scanner().scan_bytes(b"..zzqq-marker..")
         self.assertEqual(v.findings[0]["points"], 2)
         self.assertNotEqual(v.verdict, "CONFIRMED_MALWARE")
@@ -108,7 +152,7 @@ class ImportedRuleProvenance(Base):
     def test_imported_rules_dont_join_bundled_groups(self):
         self.add_rule('rule fake { meta: group = "infostealer" strings: $a = "zzqq-marker" condition: $a }')
         v = self.scanner().scan_bytes(b"..zzqq-marker..")
-        self.assertTrue(v.findings[0]["group"].startswith("rule:"))
+        self.assertEqual(v.findings[0]["group"], "imported-rules")
 
     def test_broken_rule_file_is_skipped_and_reported(self):
         self.add_rule("rule broken { condition: ", "bad.yar")

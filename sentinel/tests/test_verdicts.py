@@ -12,6 +12,11 @@ def signed_by(level, publisher="Microsoft Corporation"):
     return mock.patch.object(trust, "evaluate", return_value=trust.TrustResult(level, f"mock {level}", publisher))
 
 
+def vt(data, malicious, total=70):
+    """A VirusTotal answer about exactly these bytes."""
+    return {"sha256": hashlib.sha256(data).hexdigest(), "found": True, "malicious": malicious, "total": total}
+
+
 class Basics(Base):
     def test_eicar_is_a_test_file_not_malware(self):
         self.assertEqual(hashlib.sha256(EICAR).hexdigest(), EICAR_SHA)
@@ -62,7 +67,7 @@ class Correlation(Base):
         self.assertLessEqual(v.score, S.CLASS_CAP)
 
     def test_distinct_corroboration_still_counts(self):
-        v = self.scanner().scan_bytes(STEALER, cloud={"malicious": 30, "total": 70})
+        v = self.scanner().scan_bytes(STEALER, cloud=vt(STEALER, 30))
         self.assertEqual(v.layers, ["content", "reputation"])
         self.assertEqual(v.verdict, "LIKELY_MALICIOUS")
 
@@ -94,18 +99,16 @@ class TrustPolicy(Base):
 
     def test_trusted_strong_stays_likely_malicious(self):
         with signed_by(trust.TRUSTED_SIGNER):
-            v = self.scanner().scan_bytes(STEALER, cloud={"malicious": 30, "total": 70})
+            v = self.scanner().scan_bytes(STEALER, cloud=vt(STEALER, 30))
         self.assertEqual(v.verdict, "LIKELY_MALICIOUS")
         self.assertTrue(any("signature proves who signed" in r for r in v.reasons))
 
     def test_trusted_confirmed_stays_confirmed(self):
-        (self.home / "rules").mkdir()
-        rule = self.home / "rules" / "mine.yar"
-        rule.write_text('rule mine_high { meta: confidence = "high" strings: $a = "zzqq-marker" condition: $a }')
-        from sentinel.signatures import validate_rule_file
-        validate_rule_file(self.home, rule, "high")
-        with signed_by(trust.TRUSTED_SIGNER):
-            v = self.scanner().scan_bytes(b"..zzqq-marker..")
+        from sentinel.signatures import ScanResult, SigHit
+        hit = SigHit("bundled_high", "high", "high", "ransomware", "x", "bundled", "g", "core.yar", True, "bundled:x")
+        s = self.scanner()
+        with signed_by(trust.TRUSTED_SIGNER), mock.patch.object(s.sigs, "scan_ex", return_value=ScanResult([hit])):
+            v = s.scan_bytes(b"..zzqq-marker..")
         self.assertEqual(v.verdict, "CONFIRMED_MALWARE")
 
     def test_trusted_clean_is_likely_legitimate(self):
@@ -122,9 +125,9 @@ class Allowlist(Base):
         v2 = self.scanner().scan_bytes(WEAK, path="tool.exe")
         self.assertEqual(v2.verdict, "ALLOWED_BY_USER")
         # new, different evidence appears later -> no longer suppressed
-        v3 = self.scanner().scan_bytes(WEAK, path="tool.exe", cloud={"malicious": 30, "total": 70})
+        v3 = self.scanner().scan_bytes(WEAK, path="tool.exe", cloud=vt(WEAK, 30))
         self.assertNotEqual(v3.verdict, "ALLOWED_BY_USER")
-        self.assertTrue(any("NEW evidence" in r for r in v3.reasons))
+        self.assertTrue(any("changed" in r or "strong" in r for r in v3.reasons))
 
     def test_allow_is_exact_hash_and_reversible(self):
         v = self.scanner().scan_bytes(WEAK, path="tool.exe")
@@ -138,11 +141,59 @@ class Allowlist(Base):
         with self.assertRaises(ValueError):
             allowlist.add(self.home, self.scanner().scan_bytes(b"x"))
 
-    def test_legacy_txt_entries_only_cover_weak_and_moderate(self):
-        (self.home / "allowlist.txt").write_text(hashlib.sha256(STEALER).hexdigest() + "\n")
-        self.assertEqual(self.scanner().scan_bytes(STEALER).verdict, "ALLOWED_BY_USER")
-        v = self.scanner().scan_bytes(STEALER, cloud={"malicious": 30, "total": 70})
+    def test_legacy_txt_entries_only_cover_weak(self):
+        (self.home / "allowlist.txt").write_text(hashlib.sha256(WEAK).hexdigest() + "\n"
+                                                 + hashlib.sha256(STEALER).hexdigest() + "\n")
+        self.assertEqual(self.scanner().scan_bytes(WEAK).verdict, "ALLOWED_BY_USER")
+        self.assertEqual(self.scanner().scan_bytes(STEALER).verdict, "SUSPICIOUS")       # moderate: shown
+        v = self.scanner().scan_bytes(STEALER, cloud=vt(STEALER, 30))
         self.assertEqual(v.verdict, "LIKELY_MALICIOUS")
+
+    # ---- 0.5.1 (#4) -------------------------------------------------------------
+    def test_cannot_allowlist_likely_malicious(self):
+        v = self.scanner().scan_bytes(STEALER, cloud=vt(STEALER, 30))
+        self.assertEqual(v.verdict, "LIKELY_MALICIOUS")
+        with self.assertRaises(ValueError):
+            allowlist.add(self.home, v)
+
+    def test_same_group_escalation_is_not_hidden(self):
+        v = self.scanner().scan_bytes(WEAK, cloud=vt(WEAK, 2))           # VirusTotal: 1 point
+        allowlist.add(self.home, v)
+        self.assertEqual(self.scanner().scan_bytes(WEAK, cloud=vt(WEAK, 2)).verdict, "ALLOWED_BY_USER")
+        v2 = self.scanner().scan_bytes(WEAK, cloud=vt(WEAK, 40))         # same group, now 2 points
+        self.assertNotEqual(v2.verdict, "ALLOWED_BY_USER")
+        self.assertTrue(any("changed" in r or "now" in r for r in v2.reasons))
+
+    def test_allowlisted_result_keeps_findings_visible(self):
+        v = self.scanner().scan_bytes(WEAK)
+        allowlist.add(self.home, v)
+        v2 = self.scanner().scan_bytes(WEAK)
+        self.assertEqual(v2.verdict, "ALLOWED_BY_USER")
+        self.assertTrue(v2.findings)
+        self.assertEqual(v2.allowlist["verdict_without_it"], "INCONCLUSIVE")
+
+    def test_removal_also_revokes_legacy_copy(self):
+        h = hashlib.sha256(WEAK).hexdigest()
+        (self.home / "allowlist.txt").write_text(h + "  # old\n")
+        allowlist.add(self.home, self.scanner().scan_bytes(WEAK))          # JSON shadows legacy
+        self.assertTrue(allowlist.remove(self.home, h))
+        self.assertNotIn(h, allowlist.load(self.home))                     # not resurrected
+        self.assertEqual(self.scanner().scan_bytes(WEAK).verdict, "INCONCLUSIVE")
+
+    def test_writes_are_atomic(self):
+        v = self.scanner().scan_bytes(WEAK)
+        with mock.patch("os.replace", side_effect=OSError("crash")):
+            with self.assertRaises(OSError):
+                allowlist.add(self.home, v)
+        self.assertFalse((self.home / "allowlist.json").exists())          # no half-written file
+        allowlist.add(self.home, v)
+        self.assertEqual(len(allowlist.load(self.home)), 1)
+
+    def test_eicar_message_is_test_specific(self):
+        from helpers import EICAR
+        with self.assertRaises(ValueError) as cm:
+            allowlist.add(self.home, self.scanner().scan_bytes(EICAR))
+        self.assertIn("test file", str(cm.exception))
 
 
 class SignatureStates(Base):

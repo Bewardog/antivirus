@@ -34,7 +34,16 @@ VERDICTS (trust policy agreed in issue #4)
   only while no new evidence has appeared), SKIPPED, ERROR.
 
 "No threats detected" is never evidence of safety; every result carries a coverage report
-(issue #8) saying which engines ran and what was missing.
+(issue #8) saying which engines ran and what was missing. 0.5.1: each coverage entry also
+has a typed status code (`coverage_status`), and completeness is decided from those codes,
+never by searching the text.
+
+0.5.1 also:
+  - imported (non-bundled) YARA rules can never make a result CONFIRMED; they all share one group
+  - the allowlist compares the exact accepted findings and strength (allowlist.evaluate)
+  - severity is the highest KNOWN severity; findings of unknown type set `severity_uncertain`
+  - VirusTotal results count only when they carry this file's exact SHA-256
+  - scan_path takes the identity from the same open handle the bytes were read from
 """
 from __future__ import annotations
 
@@ -52,18 +61,53 @@ PACKAGE_DIR = pathlib.Path(__file__).resolve().parent
 PROJECT_DIR = PACKAGE_DIR.parent
 
 
+MANIFEST = PACKAGE_DIR / "self_manifest.json"
+_manifest_cache: dict | None = None
+
+
+def _normalised_sha(p: pathlib.Path) -> str:
+    """SHA-256 with CRLF -> LF, so a Windows git checkout of the same file still matches."""
+    import hashlib
+    return hashlib.sha256(p.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+
+
+def _manifest() -> dict:
+    global _manifest_cache
+    if _manifest_cache is None:
+        try:
+            import json
+            data = json.loads(MANIFEST.read_text(encoding="utf-8"))
+            _manifest_cache = data.get("files", {}) if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            _manifest_cache = {}
+    return _manifest_cache
+
+
 def own_file(p: pathlib.Path) -> bool:
-    """Sentinel's own code, rules and tests contain the very patterns it looks for (issue #14).
-    They're reported as SKIPPED with that reason, never as clean."""
+    """True only for Sentinel's OWN rule, code and test-fixture files whose content exactly
+    matches the shipped manifest (issue #14, narrowed in 0.5.1). These contain the very
+    patterns Sentinel detects, so they're reported as SKIPPED with that reason.
+    Anything else inside Sentinel's folders (a modified file, or a file that doesn't belong
+    there) is scanned normally."""
     try:
         rp = p.resolve()
     except OSError:
         return False
-    roots = [PACKAGE_DIR]
-    if (PROJECT_DIR / "pyproject.toml").is_file() and "sentinel-av" in (PROJECT_DIR / "pyproject.toml").read_text(
-            encoding="utf-8", errors="ignore"):
-        roots.append(PROJECT_DIR / "tests")
-    return any(rp == r or r in rp.parents for r in roots)
+    rel = None
+    for root in (PROJECT_DIR,):
+        try:
+            rel = rp.relative_to(root.resolve()).as_posix()
+        except ValueError:
+            continue
+    files = _manifest()
+    if rel is None or rel not in files:
+        return False
+    try:
+        return _normalised_sha(rp) == files[rel]
+    except OSError:
+        return False
+
+
 CLASS_CAP = 2
 BROWSER_ENGINE_SIZE = 50 * 1024 * 1024
 
@@ -77,6 +121,12 @@ CLEAN_LOOKING = {"NO_THREATS_DETECTED", "LIKELY_LEGITIMATE", "ALLOWED_BY_USER"}
 
 FAMILY_SEVERITY = {"infostealer": "high", "ransomware": "high", "dropper": "high",
                    "defense-evasion": "high", "injector": "medium", "test": "none"}
+SEVERITY_ORDER = ["none", "low", "medium", "high"]
+
+# Typed coverage statuses (issue #8). Completeness is decided from these, never from text.
+COVERAGE_CODES = {"completed", "partial", "not_requested", "not_applicable", "unavailable",
+                  "failed", "skipped", "timeout", "unknown", "ignored", "not_found"}
+COVERAGE_GAPS = {"partial", "unavailable", "failed", "skipped", "timeout", "unknown", "ignored"}
 
 
 @dataclass
@@ -91,6 +141,7 @@ class Finding:
     confirmed: bool = False
     counted: bool = True
     note: str = ""
+    ref: str = ""          # Sentinel-generated reference: rule id, heuristic group (safe for the AI)
 
 
 @dataclass
@@ -106,9 +157,12 @@ class Verdict:
     findings: list[dict] = field(default_factory=list)
     strength: str = "none"                                    # none | weak | moderate | strong | confirmed
     severity: str = "none"                                    # potential impact if real: none|low|medium|high|unknown
+    severity_uncertain: bool = False                          # some counted findings have no known family
     completeness: str = "complete"                            # complete | partial | not analysed
-    coverage: dict = field(default_factory=dict)
+    coverage: dict = field(default_factory=dict)              # engine -> human-readable detail
+    coverage_status: dict = field(default_factory=dict)       # engine -> typed code (COVERAGE_CODES)
     identity: dict = field(default_factory=dict)
+    allowlist: dict = field(default_factory=dict)             # {"applied", "reason", "verdict_without_it"}
     # Structured, sanitized evidence for the AI explainer: only numbers, booleans and
     # names/descriptions WE wrote, never text taken from inside the scanned file.
     evidence: dict = field(default_factory=dict)
@@ -192,7 +246,7 @@ class Scanner:
         pass
 
     @staticmethod
-    def _read_stable(p: pathlib.Path) -> bytes:
+    def _read_stable(p: pathlib.Path) -> bytes:   # kept for callers/tests; scan_path uses _read_with_identity
         """Read at most MAX_SIZE bytes (the limit is enforced DURING the read, issue #13) and make sure
         the file didn't change while we read it (from ThreatLens)."""
         with p.open("rb") as fh:
@@ -224,82 +278,126 @@ class Scanner:
         return sum(per_class.values()), per_class
 
     # ------------------------------------------------------------------ main
+    @staticmethod
+    def _cov(v: Verdict, name: str, code: str, text: str | None = None) -> None:
+        assert code in COVERAGE_CODES, code
+        v.coverage_status[name] = code
+        v.coverage[name] = text if text is not None else code.replace("_", " ")
+
     def scan_bytes(self, data: bytes, path: str = "<bytes>", real_path: pathlib.Path | None = None,
                    cloud: dict | None = None, context: list[str] | None = None,
                    verify_signature: bool | None = None, identity: dict | None = None) -> Verdict:
         vec, facts = features.extract(data)
         v = Verdict(path=path, sha256=facts.sha256, verdict="NO_THREATS_DETECTED")
         v.identity = dict(identity or {}, sha256=facts.sha256)
-        cov = v.coverage
-        cov["file_read"] = "complete"
-        cov["pe_parser"] = ("not applicable" if not data.startswith(b"MZ") else
-                            "malformed executable; partly analysed" if facts.parse_error else "completed")
-        cov["heuristics"] = "completed"
+        cov = self._cov
+        cov(v, "file_read", "completed", "complete")
+        if not data.startswith(b"MZ"):
+            cov(v, "pe_parser", "not_applicable")
+        elif facts.parse_error:
+            cov(v, "pe_parser", "partial", "malformed executable; partly analysed")
+        else:
+            cov(v, "pe_parser", "completed")
+        cov(v, "heuristics", "completed")
         sres = self.sigs.scan_ex(data)
-        cov["yara"] = sres.error or self.sigs.status()
-        cov["ml"] = ("completed" if self.model else
-                     f"unavailable: {self.model_problem or 'no trained model yet'}")
+        if sres.error:
+            cov(v, "yara", sres.code, sres.error)
+        else:
+            cov(v, "yara", self.sigs.status_code(), self.sigs.status())
+        if self.model:
+            cov(v, "ml", "completed")
+        else:
+            cov(v, "ml", "unavailable", f"unavailable: {self.model_problem or 'no trained model yet'}")
+
+        # bytes handed in with a path but no identity: only check that file's signature if it
+        # provably holds these exact bytes (issue #2); never attach an unrelated signature
+        if real_path is not None and not (identity or {}).get("stat"):
+            try:
+                from .identity import sha256_file
+                if sha256_file(pathlib.Path(real_path)) == facts.sha256:
+                    v.identity.update(path=str(real_path), stat=self._stat_id(pathlib.Path(real_path)))
+                else:
+                    real_path = None
+            except OSError:
+                real_path = None
 
         if facts.sha256 in self.block:
             v.verdict, v.strength, v.severity, v.score = "USER_BLOCKED", "confirmed", "unknown", 99
             v.reasons.append("this exact file is on your blocklist (your own decision, not an independent detection)")
+            cov(v, "virustotal", "not_requested")
+            cov(v, "signature", "not_requested", "not checked (on your blocklist)")
             self._finish(v, facts, [])
             return v
 
         F: list[Finding] = []
 
-        def add(source, cls, group, pts, desc, family="", confirmed=False):
-            F.append(Finding(f"F{len(F) + 1}", source, cls, group, pts, desc, family, confirmed))
+        def add(source, cls, group, pts, desc, family="", confirmed=False, ref=""):
+            F.append(Finding(f"F{len(F) + 1}", source, cls, group, pts, desc, family, confirmed, ref=ref))
 
         # YARA
         test_file = False
         for h in sres.hits:
-            tag = "" if h.source == "bundled" else (" [your rule, validated]" if h.validated else " [unvalidated rule]")
             if h.family == "test" and h.source == "bundled":
                 test_file = True
-                add("yara", "content", h.group, 0, f"rule {h.rule}: {h.description}", h.family)
+                add("yara", "content", h.group, 0, f"rule {h.rule}: {h.description}", h.family, ref=h.ref)
                 continue
-            if h.confidence == "high":
-                add("yara", "content", h.group, 3, f"rule {h.rule} (high){tag}: {h.description}", h.family, True)
+            pts = {"high": 3, "medium": 2}.get(h.confidence, 1)
+            if h.imported:
+                tag = " [your rule, validated]" if h.validated else " [unvalidated imported rule]"
+                # imported rules never confirm on their own (0.5.1, issue #5)
+                add("yara", "content", h.group, pts,
+                    f"imported rule {h.rule} ({h.confidence}){tag} in {h.rule_file}"
+                    + (f" (declares {h.declared}, capped)" if h.declared != h.confidence else ""),
+                    h.family, False, ref=h.ref)
+            elif h.confidence == "high":
+                add("yara", "content", h.group, 3, f"rule {h.rule} (high): {h.description}", h.family, True, ref=h.ref)
             else:
-                add("yara", "content", h.group, 2 if h.confidence == "medium" else 1,
-                    f"rule {h.rule} ({h.confidence}){tag}: {h.description}"
-                    + (f" (declares {h.declared}, capped)" if h.declared != h.confidence else ""), h.family)
+                add("yara", "content", h.group, pts, f"rule {h.rule} ({h.confidence}): {h.description}",
+                    h.family, ref=h.ref)
 
         # heuristics
         for cls, group, desc in self._heuristic_items(facts):
-            add("heuristic", cls, group, 1, desc, "infostealer" if group == "infostealer" else "")
+            add("heuristic", cls, group, 1, desc, "infostealer" if group == "infostealer" else "", ref=group)
 
-        # ML (correlated with content features; see module docstring)
+        # ML (correlated with content features; see module docstring and issue #1, deferred to 0.6)
         if self.model is not None:
             p = self.model.score(vec)
             v.ml_score = round(p, 4)
             th = self.model.thresholds
             if p >= th.block:
-                add("ml", "model", "model", 2, f"ML score {p:.3f} >= block threshold {th.block:.3f}")
+                add("ml", "model", "model", 2, f"ML score {p:.3f} >= block threshold {th.block:.3f}", ref="model")
             elif p >= th.warn:
-                add("ml", "model", "model", 1, f"ML score {p:.3f} >= warn threshold {th.warn:.3f}")
+                add("ml", "model", "model", 1, f"ML score {p:.3f} >= warn threshold {th.warn:.3f}", ref="model")
 
         # VirusTotal (opt-in); only used if it describes THIS exact file (issue #2)
-        if cloud is not None:
-            if cloud.get("sha256") and cloud["sha256"] != facts.sha256:
-                cov["virustotal"] = "result was for a different version of the file; ignored"
-            elif "malicious" in cloud:
-                m, total = int(cloud.get("malicious", 0)), int(cloud.get("total", 0))
-                cov["virustotal"] = f"completed ({m}/{total} engines)"
-                if m >= 5:
-                    add("cloud", "reputation", "reputation:virustotal", 2, f"VirusTotal: {m}/{total} engines detect it")
-                elif m >= 1:
-                    add("cloud", "reputation", "reputation:virustotal", 1,
-                        f"VirusTotal: {m}/{total} engines detect it (few; could be their false positive)")
+        if cloud is None:
+            cov(v, "virustotal", "not_requested")
+        elif cloud.get("error"):
+            cov(v, "virustotal", "failed", str(cloud["error"])[:120])
+        elif cloud.get("sha256") != facts.sha256:
+            cov(v, "virustotal", "ignored",
+                "result was for a different version of the file; ignored" if cloud.get("sha256") else
+                "result didn't say which file it describes; ignored")
+        elif cloud.get("found") is False:
+            cov(v, "virustotal", "not_found", "VirusTotal has never seen this file (unknown to it; not evidence either way)")
+        elif "malicious" in cloud:
+            m, total = int(cloud.get("malicious", 0)), int(cloud.get("total", 0))
+            if m == 0:
+                cov(v, "virustotal", "completed", f"completed: 0/{total} engines detect it (not proof of safety)")
             else:
-                cov["virustotal"] = cloud.get("note") or cloud.get("error") or "no result"
+                cov(v, "virustotal", "completed", f"completed ({m}/{total} engines)")
+            if m >= 5:
+                add("cloud", "reputation", "reputation:virustotal", 2,
+                    f"VirusTotal: {m}/{total} engines detect it", ref="virustotal")
+            elif m >= 1:
+                add("cloud", "reputation", "reputation:virustotal", 1,
+                    f"VirusTotal: {m}/{total} engines detect it (few; could be their false positive)", ref="virustotal")
         else:
-            cov["virustotal"] = "not requested"
+            cov(v, "virustotal", "unknown", cloud.get("note") or "no usable result")
 
         # sweep context (where the file auto-starts from)
         for c in (context or []):
-            add("context", "context", "context:autostart-location", 1, c)
+            add("context", "context", "context:autostart-location", 1, c, ref="autostart-location")
 
         # signature: checked whenever there's any evidence, or when asked (single-file scans)
         want_sig = bool(F) or test_file or (verify_signature if verify_signature is not None
@@ -315,10 +413,17 @@ class Scanner:
                 except OSError:
                     t = trust.TrustResult(trust.UNAVAILABLE, "file disappeared during the signature check")
             if t.level == trust.INVALID:
-                add("signature", "integrity", "integrity:signature", 1, f"signature: {t.detail}")
+                add("signature", "integrity", "integrity:signature", 1, f"signature: {t.detail}", ref="signature")
         v.trust = t.level
-        cov["signature"] = (f"{t.level}" + (f": {t.detail}" if t.detail else "")) if want_sig \
-            else "not checked (no evidence found)"
+        sig_text = f"{t.level}" + (f": {t.detail}" if t.detail else "")
+        if not want_sig:
+            cov(v, "signature", "not_requested", "not checked (no evidence found)")
+        elif t.level == trust.UNAVAILABLE:
+            cov(v, "signature", "unavailable", sig_text)
+        elif t.level == trust.UNSUPPORTED:
+            cov(v, "signature", "not_applicable", sig_text)
+        else:
+            cov(v, "signature", "completed", sig_text)
 
         total, per_class = self._correlate(F)
         confirmed = any(f.confirmed and f.counted for f in F)
@@ -354,26 +459,20 @@ class Scanner:
 
     def _apply_allowlist(self, v: Verdict, F: list[Finding]) -> None:
         e = self.allow.get(v.sha256)
-        if not e or v.strength == "confirmed" or v.verdict == "TEST_FILE":
-            if e:
-                v.reasons.append("you allowlisted this file, but confirmed findings are never suppressed")
+        if not e:
             return
-        current = {f.group for f in F if f.counted}
-        when = (e.get("added") or "")[:10] or "earlier"
-        if e.get("legacy"):
-            if v.strength in ("weak", "moderate", "none"):
-                v.verdict = "ALLOWED_BY_USER"
-                v.reasons.append("you marked this file as safe (older allowlist entry; covers weak/moderate findings only)")
-            else:
-                v.reasons.append("you allowlisted this file (older entry), but its evidence is now strong; not suppressed")
+        if v.verdict == "TEST_FILE":
+            v.reasons.append("this is the EICAR test file, so your allowlist entry doesn't change anything")
             return
-        new = current - set(e.get("accepted_groups") or [])
-        if new:
-            v.reasons.append(f"you allowlisted this file on {when}, but NEW evidence has appeared since "
-                             f"({', '.join(sorted(new))}); not suppressed")
-        else:
-            v.verdict = "ALLOWED_BY_USER"
-            v.reasons.append(f"you marked this exact file as safe on {when}; same evidence as then")
+        if v.strength == "confirmed":
+            v.allowlist = {"applied": False, "reason": "confirmed findings are never hidden by the allowlist"}
+            v.reasons.append("you allowlisted this file, but confirmed findings are never hidden")
+            return
+        ok, why = allowlist_mod.evaluate(e, v.strength, [asdict(f) for f in F])
+        v.allowlist = {"applied": ok, "reason": why, "verdict_without_it": v.verdict}
+        v.reasons.append(why)
+        if ok and v.strength != "none":
+            v.verdict = "ALLOWED_BY_USER"     # findings stay listed; only the label changes
 
     @staticmethod
     def _stat_id(p: pathlib.Path):
@@ -385,18 +484,21 @@ class Scanner:
         v.reasons = [f"{f.id} {f.description}" + (f"  ({f.note})" if f.note else "") for f in F] + v.reasons
         if t is not None and t.detail and t.level not in (trust.UNCHECKED, trust.INVALID):
             v.reasons.append(f"trust: {t.detail}")
-        fams = [FAMILY_SEVERITY.get(f.family, "unknown") for f in F if f.counted and f.points > 0]
-        order = ["none", "low", "medium", "unknown", "high"]
-        v.severity = max(fams, key=order.index) if fams else ("none" if v.verdict != "USER_BLOCKED" else "unknown")
-        gaps = [k for k, s in v.coverage.items()
-                if isinstance(s, str) and (s.startswith("unavailable") or "failed" in s or "malformed" in s
-                                           or "NOT used" in s or "ignored" in s)]
+        fams = [FAMILY_SEVERITY.get(f.family) for f in F if f.counted and f.points > 0]
+        known = [x for x in fams if x is not None]
+        v.severity_uncertain = any(x is None for x in fams)
+        if known:
+            v.severity = max(known, key=SEVERITY_ORDER.index)
+        elif fams or v.verdict == "USER_BLOCKED":
+            v.severity = "unknown"
+        else:
+            v.severity = "none"
+        gaps = [k for k, c in v.coverage_status.items() if c in COVERAGE_GAPS]
         v.completeness = "partial" if gaps else "complete"
         if gaps and v.verdict in ("NO_THREATS_DETECTED", "LIKELY_LEGITIMATE"):
             v.reasons.append("limited coverage: " + "; ".join(f"{k} {v.coverage[k]}" for k in gaps))
         v.evidence = {
             "file_type": "dll" if facts.is_dll else ("exe/pe" if facts.is_pe else "non-PE"),
-            "extension": pathlib.Path(v.path).suffix.lower()[:8],
             "size_bytes": facts.size,
             "dotnet": facts.is_dotnet,
             "has_signature_blob": facts.has_signature,
@@ -409,24 +511,43 @@ class Scanner:
             "ml": "available" if self.model else "unavailable",
         }
 
+    @staticmethod
+    def _read_with_identity(p: pathlib.Path) -> tuple[bytes, list[int]]:
+        """Read at most MAX_SIZE bytes and take the identity from the SAME open handle (issue #2).
+        Also refuses if the path no longer names that handle's file by the end of the read."""
+        with p.open("rb") as fh:
+            before = os.fstat(fh.fileno())
+            data = fh.read(MAX_SIZE + 1)
+            after = os.fstat(fh.fileno())
+        if len(data) > MAX_SIZE:
+            raise Scanner.Unstable(f"file is (or grew) over the {MAX_SIZE // 2**20} MiB limit")
+        if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns) \
+                or len(data) != before.st_size:
+            raise Scanner.Unstable("file changed while being scanned; scan it again")
+        ident = [after.st_size, after.st_mtime_ns, after.st_ino, after.st_dev]
+        try:
+            if Scanner._stat_id(p) != ident:
+                raise Scanner.Unstable("the file was replaced while being scanned; scan it again")
+        except FileNotFoundError:
+            raise Scanner.Unstable("the file disappeared while being scanned") from None
+        return data, ident
+
     def scan_path(self, p: pathlib.Path, cloud: dict | None = None,
                   context: list[str] | None = None, verify_signature: bool | None = None) -> Verdict:
         try:
             if own_file(p):
                 return Verdict(str(p), "", "SKIPPED", completeness="not analysed",
-                               reasons=["not analysed: this is one of Sentinel's own files (its rules and tests "
-                                        "contain the patterns it detects)"])
+                               reasons=["not analysed: this is one of Sentinel's own, unmodified files (its rules "
+                                        "and tests contain the patterns it detects; checked against its manifest)"])
             size = p.stat().st_size
             if size > MAX_SIZE:
                 return Verdict(str(p), "", "SKIPPED", completeness="not analysed",
                                reasons=[f"not analysed: {size / 2**20:.0f} MiB is over the "
                                         f"{MAX_SIZE // 2**20} MiB limit"])
-            stat_id = self._stat_id(p)
-            data = self._read_stable(p)
-            # identity of the exact bytes analysed (issue #2)
+            data, ident = self._read_with_identity(p)
             return self.scan_bytes(data, str(p), real_path=p, cloud=cloud, context=context,
                                    verify_signature=verify_signature,
-                                   identity={"path": str(p), "stat": stat_id})
+                                   identity={"path": str(p), "stat": ident})
         except Scanner.Unstable as e:
             return Verdict(str(p), "", "SKIPPED", completeness="not analysed", reasons=[f"not analysed: {e}"])
         except PermissionError:

@@ -117,24 +117,28 @@ class FileFacts:
     parse_error: str | None = None
 
 
+# Patterns are lower-cased once and searched in a lower-cased copy: measured ~13x faster than re.IGNORECASE
+# on a 60 MiB file (2 s vs 26 s), because case-insensitive search loses the fast literal path (issue #13).
+_FAMILY_RX = {fam: [(p.decode(errors="ignore"), re.compile(p.lower())) for p in pats]
+              for fam, pats in STRING_FAMILIES.items()}
+
+
 def _string_features(data: bytes, facts: FileFacts) -> list[float]:
     strings = _PRINTABLE.findall(data)
     wide = wide_strings(data)
     n = len(strings)
     avg_len = (sum(map(len, strings)) / n) if n else 0.0
+    del strings
     wide_blob = b"\n".join(wide)
     feats = [math.log1p(n), avg_len, math.log1p(len(wide)),
              math.log1p(len(_URL.findall(data)) + len(_URL.findall(wide_blob))),
              math.log1p(len(_PATH.findall(data)) + len(_PATH.findall(wide_blob))),
              math.log1p(len(_REG.findall(data)) + len(_REG.findall(wide_blob))),
              math.log1p(len(_MZ.findall(data)))]
-    # search ASCII and UTF-16LE text together
-    lowered = data.lower() + b"\n" + wide_blob.lower()
-    for fam, pats in STRING_FAMILIES.items():
-        hits = []
-        for p in pats:
-            if re.search(p.lower(), lowered):
-                hits.append(p.decode(errors="ignore"))
+    # search ASCII and UTF-16LE text, each lower-cased once (no concatenated third copy)
+    low, wide_low = data.lower(), wide_blob.lower()
+    for fam, pats in _FAMILY_RX.items():
+        hits = [name for name, rx in pats if rx.search(low) or rx.search(wide_low)]
         feats.append(len(hits) / len(pats))
         if hits:
             facts.string_hits[fam] = hits
@@ -192,7 +196,9 @@ def _pe_features(data: bytes, facts: FileFacts) -> list[float]:
     for i, s in enumerate(pe.sections):
         name = s.Name.rstrip(b"\x00").decode(errors="ignore")
         names_vec[_hash_bin(name, SECTION_HASH_BINS)] += 1
-        e = s.get_entropy()
+        # pefile's get_entropy() counts bytes with a Python Counter: ~0.5 s per MiB (31 s for a 60 MiB
+        # section). Same Shannon formula with NumPy (issue #13).
+        e = _entropy(s.get_data())
         ents.append(e)
         if e < 1.0 and s.SizeOfRawData > 1024 * 1024:
             facts.padding_section_bytes += s.SizeOfRawData

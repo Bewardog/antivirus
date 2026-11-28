@@ -172,16 +172,22 @@ class Scanner:
                         f"section data (a trick to exceed antivirus size limits)"))
         return out
 
+    class Unstable(Exception):
+        pass
+
     @staticmethod
     def _read_stable(p: pathlib.Path) -> bytes:
-        """Read a file and make sure it didn't change while we read it (from ThreatLens)."""
+        """Read at most MAX_SIZE bytes (the limit is enforced DURING the read, issue #13) and make sure
+        the file didn't change while we read it (from ThreatLens)."""
         with p.open("rb") as fh:
             before = os.fstat(fh.fileno())
-            data = fh.read()
+            data = fh.read(MAX_SIZE + 1)
             after = os.fstat(fh.fileno())
+        if len(data) > MAX_SIZE:
+            raise Scanner.Unstable(f"file is (or grew) over the {MAX_SIZE // 2**20} MiB limit")
         if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns) \
                 or len(data) != before.st_size:
-            raise RuntimeError("file changed while being scanned; scan it again")
+            raise Scanner.Unstable("file changed while being scanned; scan it again")
         return data
 
     @staticmethod
@@ -401,6 +407,8 @@ class Scanner:
             return self.scan_bytes(data, str(p), real_path=p, cloud=cloud, context=context,
                                    verify_signature=verify_signature,
                                    identity={"path": str(p), "stat": stat_id})
+        except Scanner.Unstable as e:
+            return Verdict(str(p), "", "SKIPPED", completeness="not analysed", reasons=[f"not analysed: {e}"])
         except PermissionError:
             return Verdict(str(p), "", "SKIPPED", completeness="not analysed",
                            reasons=["not analysed: access denied (file in use or protected)"])

@@ -36,7 +36,8 @@ class SelfExclusion(Base):
 
     def test_crlf_checkout_still_matches(self):
         p = ROOT / "sentinel" / "rules" / "core.yar"
-        crlf = self.write("core.yar", p.read_bytes().replace(b"\n", b"\r\n"))
+        lf = p.read_bytes().replace(b"\r\n", b"\n")          # the checkout may already be CRLF (Windows CI)
+        crlf = self.write("core.yar", lf.replace(b"\n", b"\r\n"))
         self.assertEqual(S._normalised_sha(crlf), S._manifest()["sentinel/rules/core.yar"])
 
 

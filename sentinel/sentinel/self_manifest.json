@@ -27,7 +27,7 @@
   "tests/test_model.py": "01a038909812579be672fa31c8262e31f87eb1a701946dd70a883dd419850ef1",
   "tests/test_quarantine.py": "bd9d0743ec5aed226181835f99aa9ccd78ec8bd1ed367883e4f0976ad3fbd7b6",
   "tests/test_rules.py": "5c0867bbf6634520e954f9ae574db959aa5fef92255098142497d409882c73f1",
-  "tests/test_self_exclusion.py": "c4be5012d86377ce5dfb922861b19b564f740856aa0257d14aee79d3b46dd7bc",
+  "tests/test_self_exclusion.py": "c0e35dc35f3d5c69991ceda4c803582cabae994d682aa9fdac827eadcea93ab4",
   "tests/test_sweep.py": "ebf618274f0032e8e96566dd6b006781133b0d3ddcf3c4f1333301dc8eba678f",
   "tests/test_verdicts.py": "9cfd6881fbf6bb85293f3ef36485583bf38a73130ba443949d42624ec7c65b36",
   "tests/test_windows.py": "b0fff0907c1cdf7b5f30590d52ada2cb32fbaa9314685b827c05b861c7ded24f"

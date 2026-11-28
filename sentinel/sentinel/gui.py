@@ -272,7 +272,7 @@ class App:
         if "cloud" in ex:
             lines += ["", "VirusTotal:", "  " + json.dumps(ex["cloud"])]
         if "ai" in ex:
-            lines += ["", llm.format_explanation(ex["ai"], indent="  "),
+            lines += ["", llm.format_explanation(ex["ai"], indent="  ", gui=True),
                       "  (AI output is advisory and can be wrong. It never changes the verdict.)"]
         self.set_detail("\n".join(lines))
 

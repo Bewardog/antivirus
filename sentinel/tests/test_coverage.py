@@ -1,10 +1,9 @@
 """0.5.1: typed coverage statuses (#8), VirusTotal binding (#2/#12), severity (#8), identity (#2)."""
 import hashlib
-import pathlib
 import unittest
 from unittest import mock
 
-from helpers import Base, WEAK, STEALER, CLEAN_PE
+from helpers import Base, WEAK, CLEAN_PE
 from sentinel import scanner as S, trust
 
 
@@ -89,6 +88,20 @@ class Identity(Base):
             v = self.scanner().scan_path(p)
         self.assertEqual(v.verdict, "SKIPPED")
         self.assertIn("replaced", v.reasons[0])
+
+
+
+class SignifyErrors(unittest.TestCase):
+    """#7: off Windows, only a digest mismatch counts as 'modified after signing'."""
+    def test_classification(self):
+        class AuthenticodeInvalidDigestError(Exception): pass
+        class VerificationError(Exception): pass
+        self.assertEqual(trust.classify_signify_error(AuthenticodeInvalidDigestError("x")).level, trust.INVALID)
+        self.assertEqual(trust.classify_signify_error(VerificationError("The expected hash does not match the digest in SpcInfo")).level,
+                         trust.INVALID)
+        self.assertEqual(trust.classify_signify_error(VerificationError("certificate chain not trusted")).level,
+                         trust.UNTRUSTED_CHAIN)
+        self.assertEqual(trust.classify_signify_error(ValueError("parse problem")).level, trust.UNAVAILABLE)
 
 
 if __name__ == "__main__":

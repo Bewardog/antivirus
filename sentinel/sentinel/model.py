@@ -152,9 +152,17 @@ def split_data(X, y, times, split: str, seed: int, families=None, min_per_class:
     else:
         tr, rest = train_test_split(idx, test_size=0.30, stratify=y, random_state=seed)
         cal, te = train_test_split(rest, test_size=0.50, stratify=y[rest], random_state=seed)
-    for name, ix in (("calibration", cal), ("test", te)):
-        if len(set(y[ix])) < 2:
-            raise DatasetError(f"{name} set has only one class; add more data of both kinds")
+    # every partition (train included) needs both classes in usable numbers; a family split with a
+    # few huge families can otherwise leave one side empty (0.5.1, #10). Refuse with a clear reason.
+    for name, ix in (("train", tr), ("calibration", cal), ("test", te)):
+        counts = {0: int((y[ix] == 0).sum()), 1: int((y[ix] == 1).sum())}
+        if min(counts.values()) == 0:
+            raise DatasetError(f"{name} set has only one class ({counts[0]} benign, {counts[1]} malicious); "
+                               "add more data of both kinds" + (" or more distinct families" if families is not None else ""))
+        if families is not None and min(counts.values()) < min_per_class:
+            raise DatasetError(f"{name} set has too few samples of one class ({counts[0]} benign, {counts[1]} "
+                               f"malicious; need at least {min_per_class} each). A few large families can cause "
+                               "this; add more families or lower --min-per-class knowingly")
     return tr, cal, te, info
 
 

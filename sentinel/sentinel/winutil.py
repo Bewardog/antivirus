@@ -9,7 +9,7 @@ Fix: drop PSModulePath from the child's environment so powershell.exe uses its d
 Values are passed via environment variables, never spliced into the command text.
 
 0.5.1 (#11): system programs (powershell.exe, schtasks.exe, icacls.exe ...) are started by their
-full path under %SystemRoot%\System32, never looked up through PATH or the current folder,
+full path in the System32 folder, never looked up through PATH or the current folder,
 where a planted powershell.exe could otherwise be picked up (worse when elevated).
 """
 from __future__ import annotations

@@ -6,7 +6,7 @@ weak signal, or the same evidence counted twice, can never make a file "maliciou
 Microsoft Defender on. Sentinel is a transparent second opinion, not a replacement.
 
 ## Quick start (Windows 11)
-1. Install Python 3.10+ from python.org (keep "py launcher" and "tcl/tk" ticked).
+1. Install Python 3.12 or newer from python.org (keep "py launcher" and "tcl/tk" ticked).
 2. Put the `sentinel` folder somewhere, e.g. `Documents\Sentinel`.
 3. Double-click **Start.bat**. The first run installs pinned dependencies into a private `.venv`;
    every later run checks the install and repairs it if needed.

@@ -27,7 +27,7 @@ from tkinter import ttk, filedialog, messagebox
 from . import allowlist, cloud, llm
 from .cli import HOME, _iter_files
 from .identity import StaleVerdict, verify as verify_identity
-from .quarantine import quarantine, list_items, restore, QuarantineError
+from .quarantine import quarantine, list_items, restore, storage_protection, QuarantineError
 from .scanner import Scanner, SEVERITY, FLAGGED, QUARANTINABLE, CLEAN_LOOKING
 
 TAG_COLORS = {"CONFIRMED_MALWARE": "#ffb3b3", "USER_BLOCKED": "#ffb3b3", "LIKELY_MALICIOUS": "#ffc9c9",
@@ -162,7 +162,9 @@ class App:
         except Exception as e:                      # never block the window on this
             self.engines.set(f"Engines: couldn't load ({type(e).__name__})")
 
-    def run_bg(self, label, fn, scan: str = ""):
+    def run_bg(self, label, fn, scan: str = "", done_msg: str = "Done."):
+        """Scans report their own status (scan_status). Other tasks (AI, VirusTotal, quarantine)
+        report into the status bar only and never touch the scan's completeness (#12)."""
         if self.busy:
             return
         self.busy = True; self.cancel.clear(); self.status.set(label)
@@ -177,9 +179,12 @@ class App:
                 if scan:
                     self.q.put(("done", "canceled" if self.cancel.is_set() else "completed"))
                 else:
-                    self.q.put(("done", None))
+                    self.q.put(("task_done", done_msg))
             except Exception as e:
-                self.q.put(("done", f"failed: {type(e).__name__}: {e}"))
+                if scan:
+                    self.q.put(("done", f"failed: {type(e).__name__}: {e}"))
+                else:
+                    self.q.put(("task_done", f"{label.rstrip('.')} failed: {type(e).__name__}: {str(e)[:120]}"))
         threading.Thread(target=worker, daemon=True).start()
 
     def poll(self):
@@ -202,6 +207,11 @@ class App:
                     rec, new = payload
                     rec.verdict = new
                     self.rebuild(keep=rec)
+                elif kind == "task_done":
+                    self.busy = False; self.progress.stop(); self.stop_btn.configure(state="disabled")
+                    if payload:
+                        self.status.set(payload)
+                    self.update_buttons()
                 elif kind == "done":
                     self.busy = False; self.progress.stop(); self.stop_btn.configure(state="disabled")
                     if payload is not None:
@@ -343,7 +353,8 @@ class App:
         if v is None:
             self.set_detail(f"NOT SCANNED\n\nFound in: {r.where}\nTarget: {r.target}\n\n{r.note}"); return
         lines = [f"{r.status.replace('_', ' ')}: {PLAIN.get(r.status, '')}",
-                 f"Evidence strength: {v.strength}   Potential severity if real: {v.severity}   "
+                 f"Evidence strength: {v.strength}   Potential severity if real: {v.severity}"
+                 + (" (some findings of unknown type)" if v.severity_uncertain else "") + "   "
                  f"Scan coverage: {v.completeness}",
                  f"File:    {v.path}", f"SHA-256: {v.sha256}",
                  f"Score {v.score}; independent kinds of evidence: {', '.join(v.layers) or 'none'}"
@@ -353,8 +364,11 @@ class App:
             lines += ["", "Coverage:"] + [f"  {k}: {s}" for k, s in v.coverage.items()]
         if "cloud" in r.extra:
             lines += ["", "VirusTotal:", "  " + json.dumps(r.extra["cloud"])]
+        if v.allowlist:
+            lines += ["", "Allowlist: " + ("applied: " if v.allowlist.get("applied") else "NOT applied: ")
+                      + v.allowlist.get("reason", "")]
         if "ai" in r.extra:
-            lines += ["", llm.format_explanation(r.extra["ai"], indent="  ", gui=True),
+            lines += ["", llm.format_explanation(r.extra["ai"], indent="  ", gui=True, verdict=v),
                       "  (AI output is advisory and can be wrong. It never changes the verdict.)"]
         self.set_detail("\n".join(lines))
 
@@ -369,7 +383,7 @@ class App:
             self.q.put(("status", f"Asking {model}... (first run loads the model, can take a minute)"))
             r.extra["ai"] = llm.explain(r.verdict, model=model, think=think)
             self.q.put(("refresh", None))
-        self.run_bg("Requesting AI explanation...", job)
+        self.run_bg("Requesting AI explanation...", job, done_msg="AI explanation ready (advisory only).")
 
     def vt_lookup(self):
         r = self.selected_record()
@@ -390,19 +404,25 @@ class App:
                 self.q.put(("error", ("File changed", str(e)))); return
             res = cloud.lookup(v.sha256, key)
             r.extra["cloud"] = res
-            if "malicious" in res:  # re-score keeping the original context; ignored if the bytes changed
-                nv = self.get_scanner().scan_path(pathlib.Path(v.path), cloud=res, context=self.context_for(v))
-                self.q.put(("replace", (r, nv)))
+            # Re-score with EVERY outcome (detections, none, not found, error) so the result's coverage
+            # says what happened; keep the original context and signature policy (#12)
+            nv = self.get_scanner().scan_path(pathlib.Path(v.path), cloud=res, context=self.context_for(v),
+                                              verify_signature=True if v.trust != "unchecked" else None)
+            if nv.sha256 != v.sha256:
+                self.q.put(("error", ("File changed", "The file changed during the lookup; scan it again.")))
+                return
+            self.q.put(("replace", (r, nv)))
             self.q.put(("refresh", None))
-        self.run_bg("Looking up hash on VirusTotal...", job)
+        self.run_bg("Looking up hash on VirusTotal...", job, done_msg="VirusTotal lookup finished.")
 
     def mark_fp(self):
         v = self.selected()
         if not v or not messagebox.askyesno(
                 "Mark as false positive",
                 f"Add this exact file to your allowlist?\n\n{v.path}\n\nOnly do this if you're sure it's "
-                "legitimate. The evidence it has now will be accepted; if NEW evidence appears later it will "
-                "be flagged again. Confirmed malware is never suppressed. You can undo this in 'Allowlist'."):
+                "legitimate. Exactly the evidence it has now will be accepted; if any finding is new or gets "
+                "stronger later it will be flagged again. Only weak or moderate results can be allowlisted; "
+                "strong and confirmed evidence is never hidden. You can undo this in 'Allowlist'."):
             return
         try:
             verify_identity(v)              # allow exactly what was scanned (#2)
@@ -425,7 +445,7 @@ class App:
                 self.q.put(("quarantined", r))
             except (QuarantineError, StaleVerdict) as e:
                 self.q.put(("error", ("Not quarantined", str(e))))
-        self.run_bg("Quarantining...", job)
+        self.run_bg("Quarantining...", job, done_msg="")
 
     def report(self) -> dict:
         rows = []
@@ -459,17 +479,30 @@ class App:
             messagebox.showerror("Save failed", str(e))
 
     def quarantine_manager(self):
-        win = tk.Toplevel(self.root); win.title("Quarantine manager"); win.geometry("900x380")
-        tv = ttk.Treeview(win, columns=("when", "verdict", "path"), show="headings")
-        for c, w in (("when", 150), ("verdict", 200), ("path", 520)):
+        win = tk.Toplevel(self.root); win.title("Quarantine manager"); win.geometry("980x400")
+        prot = tk.StringVar()
+        ttk.Label(win, textvariable=prot, foreground="#555").pack(anchor="w", padx=10, pady=(8, 0))
+        tv = ttk.Treeview(win, columns=("when", "verdict", "status", "path"), show="headings")
+        for c, w in (("when", 150), ("verdict", 180), ("status", 160), ("path", 460)):
             tv.heading(c, text=c.title()); tv.column(c, width=w)
         tv.pack(fill="both", expand=True, padx=10, pady=10)
 
         def refresh():
             tv.delete(*tv.get_children())
-            for it in list_items(HOME / "quarantine"):
+            q = HOME / "quarantine"
+            try:
+                prot.set("Quarantine folder: " + (storage_protection(q) if q.exists() else "not created yet")
+                         + ".  Stored copies are scrambled so they can't run (not encrypted).")
+                items = list_items(q)
+            except QuarantineError as e:
+                prot.set(str(e)); items = []
+            for it in items:
                 label = it["verdict"] if not it.get("error") else f"{it['verdict']} ({it['error']})"
-                tv.insert("", "end", iid=it["operation"], values=(it["quarantined_at"], label, it["original_path"]))
+                status = it.get("status", "")
+                if status == "needs_review":
+                    status = "NEEDS REVIEW: " + it.get("note", "")[:80]
+                tv.insert("", "end", iid=it["operation"],
+                          values=(it["quarantined_at"], label, status, it["original_path"]))
 
         def do_restore():
             sel = tv.selection()
@@ -497,7 +530,8 @@ class App:
             for e in allowlist.load(HOME).values():
                 tv.insert("", "end", iid=e["sha256"], values=(
                     "older entry" if e.get("legacy") else (e.get("added") or "")[:16], e.get("name") or e["sha256"][:16],
-                    ", ".join(e.get("accepted_groups") or []) or "-"))
+                    (f"{e.get('strength_at_time', '?')}: " if not e.get("legacy") else "weak only: ")
+                    + (", ".join(e.get("accepted_groups") or []) or "-")))
 
         def remove():
             sel = tv.selection()

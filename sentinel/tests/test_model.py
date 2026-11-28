@@ -67,6 +67,13 @@ class Splits(unittest.TestCase):
         self.assertFalse(mal(tr) & mal(te))
         self.assertFalse(mal(cal) & mal(te))
 
+    def test_few_huge_families_are_refused_clearly(self):
+        X, y, H, T = data()
+        fams = np.array(["onlyfam" if lab == 1 else "" for lab in y], dtype=object)   # 1 family: one split gets all
+        with self.assertRaises(DatasetError) as cm:
+            split_data(X, y, T, "random", 0, fams)
+        self.assertIn("malicious", str(cm.exception))
+
 
 class Training(Base):
     def test_report_has_measured_rates_cis_balance_and_leakage(self):

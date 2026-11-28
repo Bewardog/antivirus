@@ -4,7 +4,7 @@ Features are deliberately static: nothing is executed. The vector is a fixed
 length so it can be fed straight into a gradient-boosted tree model.
 
 Groups:
-  * byte histogram (256) + byte-entropy histogram (64)
+  * byte histogram (256) + byte-entropy histogram (256: 16 entropy bins x 16 nibble values)
   * general file info
   * PE header fields
   * section statistics (entropy, size ratios, permission anomalies)

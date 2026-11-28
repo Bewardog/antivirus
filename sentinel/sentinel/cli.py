@@ -28,7 +28,7 @@ from dataclasses import asdict
 import numpy as np
 
 from . import features
-from .scanner import Scanner, SEVERITY, FLAGGED, QUARANTINABLE
+from .scanner import Scanner, SEVERITY, FLAGGED, QUARANTINABLE, MAX_SIZE
 
 HOME = pathlib.Path(os.environ.get("SENTINEL_HOME", pathlib.Path.home() / ".sentinel"))
 COLORS = {"CONFIRMED_MALWARE": "\033[91m", "USER_BLOCKED": "\033[91m", "LIKELY_MALICIOUS": "\033[91m",
@@ -64,7 +64,8 @@ def _print_verdict(v, extra=""):
     ml = f" ml={v.ml_score}" if v.ml_score is not None else ""
     print(f"{c}{v.verdict:<24}{r} {v.path}{extra}  (score={v.score}{ml})")
     if v.verdict not in ("SKIPPED", "ERROR"):
-        print(f"{'':25}  evidence: {v.strength} | potential severity: {v.severity} | scan: {v.completeness}"
+        sev = v.severity + (" (some findings of unknown type)" if getattr(v, "severity_uncertain", False) else "")
+        print(f"{'':25}  evidence: {v.strength} | potential severity: {sev} | scan: {v.completeness}"
               + (f" | independent kinds: {', '.join(v.layers)}" if v.layers else ""))
     for reason in v.reasons:
         print(f"{'':25}- {reason}")
@@ -72,7 +73,7 @@ def _print_verdict(v, extra=""):
 
 def _explain(v, model, think=False):
     from .llm import explain, format_explanation
-    print(format_explanation(explain(v, model=model, think=think), indent=" " * 25))
+    print(format_explanation(explain(v, model=model, think=think), indent=" " * 25, verdict=v))
 
 
 def _cloud(v, a):
@@ -121,10 +122,8 @@ def cmd_scan(a):
         v = s.scan_path(f)
         if a.cloud and v.verdict in FLAGGED:
             c = _cloud(v, a)
-            if c and "malicious" in c:
-                v = s.scan_path(f, cloud=c)
-            elif c:
-                v.reasons.append(f"VirusTotal: {c.get('note') or c.get('error')}")
+            if c:      # every outcome (detections, none, not found, error) is recorded in coverage (#12)
+                v = s.scan_path(f, cloud=c, verify_signature=True if v.trust != "unchecked" else None)
         counts[v.verdict] = counts.get(v.verdict, 0) + 1
         partial += v.completeness != "complete"
         if a.json:
@@ -190,25 +189,24 @@ def cmd_quick(a):
 def cmd_explain(a):
     s = _scanner(a)
     p = pathlib.Path(a.file)
-    v = s.scan_path(p)
+    v = s.scan_path(p, verify_signature=True)      # same signature policy as a single-file GUI scan (#7)
     if a.cloud:
         c = _cloud(v, a)
-        if c and "malicious" in c:
-            v = s.scan_path(p, cloud=c)
-        elif c:
-            v.reasons.append(f"VirusTotal: {c.get('note') or c.get('error')}")
+        if c:
+            v = s.scan_path(p, cloud=c, verify_signature=True)
     from .llm import explain, format_explanation
     ex = explain(v, model=a.llm_model, think=a.think)
     if a.json:
         print(json.dumps({"verdict": v.to_dict(), "ai": asdict(ex)}, indent=2)); return
     _print_verdict(v)
-    print(format_explanation(ex, indent=" " * 25))
+    print(format_explanation(ex, indent=" " * 25, verdict=v))
 
 
 def _add_hash(listname, file):
     """Blocklist: exact hash of the file as it is now."""
     HOME.mkdir(parents=True, exist_ok=True)
-    h = hashlib.sha256(pathlib.Path(file).read_bytes()).hexdigest()
+    from .identity import sha256_file
+    h = sha256_file(pathlib.Path(file))           # streamed: no size limit needed
     with open(HOME / listname, "a", encoding="utf-8") as fh:
         fh.write(f"{h}  # {pathlib.Path(file).name}  {dt.date.today()}\n")
     print(f"added {h} to {HOME / listname}")
@@ -252,11 +250,19 @@ def cmd_quarantine(a):
     from .quarantine import list_items, restore, QuarantineError
     q = HOME / "quarantine"
     if a.action == "list":
-        items = list_items(q)
+        from .quarantine import storage_protection
+        try:
+            items = list_items(q)
+        except QuarantineError as e:
+            sys.exit(f"quarantine unavailable: {e}")
         for it in items:
             err = f"  [{it['error']}]" if it.get("error") else ""
+            if it.get("status") == "needs_review":
+                err += f"  [NEEDS REVIEW: {it.get('note', '')}]"
             print(f"{it['operation']}  {it['quarantined_at']}  {it['verdict']:<18} {it['original_path']}{err}")
         print(f"{len(items)} item(s) in {q}. Restore with: sentinel quarantine restore OPERATION")
+        if q.exists():
+            print(f"storage: {storage_protection(q)}; stored copies are scrambled so they can't run (not encrypted)")
     else:
         try:
             print(f"restored to {restore(a.sha256, q, pathlib.Path(a.to) if a.to else None)}")
@@ -294,7 +300,7 @@ def cmd_rules(a):
     for s in e.problems:
         print(f"  [PROBLEM] {s}")
     print(f"add your own or community rules to: {HOME / 'rules'}")
-    print("validate a reviewed rule file with: sentinel rules validate FILE --max medium")
+    print("validate a tested rule file with: sentinel rules validate FILE --max medium --evidence REPORT")
 
 
 def cmd_extract(a):
@@ -311,17 +317,23 @@ def cmd_extract(a):
     for label, d in ((0, a.benign), (1, a.malicious)):
         if not d:
             continue
-        n = 0
+        n = skipped = 0
         for f in _iter_files([d]):
             try:
-                data = f.read_bytes()
+                with f.open("rb") as fh:                  # bounded DURING the read (#13)
+                    data = fh.read(MAX_SIZE + 1)
+                if len(data) > MAX_SIZE:
+                    raise ValueError(f"over the {MAX_SIZE // 2**20} MiB limit")
                 vec, facts = features.extract(data)
             except Exception as e:
+                skipped += 1
                 print(f"skip {f}: {e}", file=sys.stderr); continue
             X.append(vec); y.append(label); H.append(facts.sha256)
             T.append(times_map.get(facts.sha256, f.stat().st_mtime if a.mtime_fallback else 0.0))
             n += 1
-        print(f"{'benign' if label == 0 else 'malicious'}: {n} files")
+        print(f"{'benign' if label == 0 else 'malicious'}: {n} files"
+              + (f" ({skipped} skipped: too large or unreadable; the dataset may be biased against them)"
+                 if skipped else ""))
     np.savez_compressed(a.output, X=np.array(X), y=np.array(y), sha256=np.array(H), t=np.array(T),
                         feature_version=features.FEATURE_VERSION)
     print(f"wrote {a.output}")

@@ -83,16 +83,33 @@ class GuiTests(Base):
         self.assertEqual(rep["results"][0]["status"], "INCONCLUSIVE")
 
     def test_cancel_is_recorded_as_partial(self):
+        """Deterministic (#15): the file list itself presses Stop after the first file."""
         (self.dir / "many").mkdir()
-        for i in range(40):
-            (self.dir / "many" / f"{i}.exe").write_bytes(CLEAN_PE + bytes([i]))
+        files = []
+        for i in range(5):
+            f = self.dir / "many" / f"{i}.exe"; f.write_bytes(CLEAN_PE + bytes([i])); files.append(f)
+
+        def files_then_cancel(*a, **k):
+            yield files[0]
+            self.app.cancel.set()
+            yield from files[1:]
         with mock.patch.object(self.gui.filedialog, "askdirectory", return_value=str(self.dir / "many")), \
-             mock.patch.object(self.gui.messagebox, "askyesno", return_value=False):
+             mock.patch.object(self.gui.messagebox, "askyesno", return_value=False), \
+             mock.patch.object(self.gui, "_iter_files", files_then_cancel):
             self.app.scan_folder()
-        self.app.cancel.set()
         self.pump(lambda: not self.app.busy)
         self.assertEqual(self.app.scan_status, "canceled")
         self.assertIn("PARTIAL", self.app.status.get())
+
+    def test_non_scan_task_finishes_status_and_keeps_scan_status(self):
+        self.app.scan_status = "completed"
+        self.app.run_bg("Requesting AI explanation...", lambda: None, done_msg="AI explanation ready.")
+        self.pump(lambda: not self.app.busy)
+        self.assertEqual(self.app.status.get(), "AI explanation ready.")
+        self.app.run_bg("Looking up...", lambda: 1 / 0)
+        self.pump(lambda: not self.app.busy)
+        self.assertIn("failed", self.app.status.get())
+        self.assertEqual(self.app.scan_status, "completed")          # a failed lookup isn't a failed scan
 
     def test_not_scanned_entries_are_shown(self):
         self.app.add_record(self.gui.Record("Run key HKCU: x", None, "file referenced but missing", r"C:\gone.exe"))

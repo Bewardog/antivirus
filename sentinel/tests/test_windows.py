@@ -46,7 +46,8 @@ class WindowsSweep(unittest.TestCase):
         items, status = sweep.collect(log=lambda *a: None)
         for name in ("Run/RunOnce keys", "startup folders", "scheduled tasks", "services & drivers"):
             with self.subTest(collector=name):
-                self.assertTrue(status[name].startswith("completed"), status[name])
+                # 'partial' is allowed (e.g. a few protected service keys) but entries must have been found
+                self.assertTrue(status[name].startswith(("completed", "partial")), status[name])
         self.assertIn("Get-ScheduledTask", status["scheduled tasks"])   # not the English-only fallback
         self.assertTrue(any(i.source == "service/driver" for i in items))
         self.assertTrue(any(i.source == "scheduled task" for i in items))
@@ -68,8 +69,26 @@ class WindowsSweep(unittest.TestCase):
     def test_sweep_end_to_end(self):
         import tempfile
         from sentinel import scanner as S, sweep
-        rep = sweep.sweep(S.Scanner(pathlib.Path(tempfile.mkdtemp()), quiet_rules=True), log=lambda *a: None)
+        with tempfile.TemporaryDirectory() as home:
+            rep = sweep.sweep(S.Scanner(pathlib.Path(home), quiet_rules=True), log=lambda *a: None)
         self.assertGreater(len(rep.entries), 10)
+        self.assertTrue(rep.collector_codes)
+
+    def test_system_tools_resolve_to_system32(self):
+        from sentinel.winutil import system_exe
+        for name in ("powershell.exe", "icacls.exe", "schtasks.exe", "whoami.exe"):
+            with self.subTest(tool=name):
+                p = pathlib.Path(system_exe(name))
+                self.assertTrue(p.is_file())
+                self.assertIn("system32", str(p).lower())
+
+    def test_quarantine_folder_is_restricted_with_acls(self):
+        import tempfile
+        from sentinel import quarantine as Q
+        with tempfile.TemporaryDirectory() as d:
+            q = pathlib.Path(d) / "q"; q.mkdir()
+            status = Q.protect_storage(q)
+            self.assertTrue(status.startswith("restricted"), status)
 
 
 if __name__ == "__main__":

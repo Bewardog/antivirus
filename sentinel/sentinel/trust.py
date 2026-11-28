@@ -93,12 +93,6 @@ def publisher_matches(subject_dn: str, trusted: set[str]) -> str | None:
 
 
 # ---------------------------------------------------------------- Windows
-_PS = ("$s = Get-AuthenticodeSignature -LiteralPath $env:SENTINEL_TARGET; "
-       "[pscustomobject]@{Status=[string]$s.Status; "
-       "Subject=[string]$s.SignerCertificate.Subject; IsOS=[bool]$s.IsOSBinary} "
-       "| ConvertTo-Json -Compress")
-
-
 # File types Windows Authenticode can sign (embedded or via catalog). Others report errors instead.
 SIGNABLE = {".exe", ".dll", ".sys", ".ocx", ".cpl", ".scr", ".drv", ".efi", ".mui", ".com", ".msi", ".msp",
             ".msix", ".appx", ".cab", ".cat", ".ps1", ".psm1", ".psd1", ".ps1xml", ".js", ".vbs", ".wsf"}
@@ -154,6 +148,19 @@ def _check_windows(path: pathlib.Path, trusted: set[str]) -> TrustResult:
 
 
 # ---------------------------------------------------------------- signify fallback
+def classify_signify_error(err) -> TrustResult:
+    """Off Windows (0.5.1, #7): only a digest/hash mismatch means 'modified after signing'.
+    Untrusted chains and everything else are NOT evidence against the file."""
+    name, msg = type(err).__name__.lower(), str(err).lower()
+    if "digest" in name or "hash" in name or any(w in msg for w in (
+            "digest does not match", "hash does not match", "invalid digest", "does not match the digest",
+            "hash mismatch", "digest mismatch")):
+        return TrustResult(INVALID, "signature present but the file was modified after signing")
+    if any(w in name + " " + msg for w in ("trust", "chain", "root", "issuer", "expired", "revoked", "certificate")):
+        return TrustResult(UNTRUSTED_CHAIN, "signed, but the certificate chain couldn't be trusted")
+    return TrustResult(UNAVAILABLE, f"signature couldn't be verified ({type(err).__name__})")
+
+
 def _check_signify(data: bytes, trusted: set[str]) -> TrustResult:
     try:
         from signify.authenticode import SignedPEFile  # type: ignore
@@ -163,7 +170,7 @@ def _check_signify(data: bytes, trusted: set[str]) -> TrustResult:
         spe = SignedPEFile(io.BytesIO(data))
         _, err = spe.explain_verify()
         if err is not None:
-            return TrustResult(INVALID, f"signature invalid: {str(err)[:100]}")
+            return classify_signify_error(err)
         for sd in spe.signed_datas:
             for cert in sd.certificates:
                 pub = publisher_matches(cert.subject.dn, trusted)

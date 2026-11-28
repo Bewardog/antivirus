@@ -21,9 +21,7 @@ from __future__ import annotations
 
 import io
 import json
-import os
 import pathlib
-import subprocess
 import sys
 from dataclasses import dataclass
 
@@ -131,14 +129,15 @@ _PS = ("$s = Get-AuthenticodeSignature -LiteralPath $env:SENTINEL_TARGET; "
 
 
 def _check_windows(path: pathlib.Path, trusted: set[str]) -> TrustResult:
-    env = dict(os.environ, SENTINEL_TARGET=str(path))  # path via env var, never spliced into the command
+    from .winutil import run_powershell, first_error_line
     try:
-        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", _PS],
-                           capture_output=True, text=True, timeout=30, env=env,
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        info = json.loads(r.stdout)
+        r = run_powershell(_PS, {"SENTINEL_TARGET": str(path)}, timeout=30)
+        info = json.loads(r.stdout) if r.stdout.strip() else {}
     except Exception as e:
         return TrustResult(UNAVAILABLE, f"signature check failed to run ({type(e).__name__})")
+    if not info.get("Status"):
+        why = first_error_line(r.stderr) or f"PowerShell exit code {r.returncode}"
+        return TrustResult(UNAVAILABLE, f"signature check returned no status ({why})")
     return map_windows_status(info.get("Status", ""), info.get("Subject", "") or "", trusted,
                               bool(info.get("IsOS")), info.get("Message", "") or "")
 

@@ -390,14 +390,19 @@ def parse_task_json(text: str) -> list[Item]:
     return out
 
 
+TASK_SOURCE = {"used": ""}
+
+
 def scheduled_tasks() -> list[Item]:
+    from .winutil import run_powershell
     try:
-        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", _PS_TASKS],
-                           capture_output=True, text=True, timeout=180, creationflags=CREATE_NO_WINDOW)
+        r = run_powershell(_PS_TASKS, timeout=180)
         if r.returncode == 0 and r.stdout.strip():
+            TASK_SOURCE["used"] = "Get-ScheduledTask"
             return parse_task_json(r.stdout)
     except Exception:
         pass
+    TASK_SOURCE["used"] = "schtasks fallback (English Windows only)"
     # fallback: English-only CSV headers
     r = subprocess.run(["schtasks", "/query", "/fo", "csv", "/v"], capture_output=True, text=True,
                        timeout=180, creationflags=CREATE_NO_WINDOW)
@@ -426,9 +431,8 @@ def startup_folders() -> list[Item]:
     if lnks:
         ps = ("$s=New-Object -ComObject WScript.Shell; $env:SENTINEL_LNKS -split '\\|' | ForEach-Object { "
               "$k=$s.CreateShortcut($_); [pscustomobject]@{l=$_; t=$k.TargetPath; a=$k.Arguments} } | ConvertTo-Json -Compress")
-        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
-                           capture_output=True, text=True, timeout=60,
-                           env=dict(os.environ, SENTINEL_LNKS="|".join(lnks)), creationflags=CREATE_NO_WINDOW)
+        from .winutil import run_powershell
+        r = run_powershell(ps, {"SENTINEL_LNKS": "|".join(lnks)}, timeout=60)
         res = json.loads(r.stdout or "[]")
         for e in ([res] if isinstance(res, dict) else res):
             resolved[e["l"]] = (e.get("t") or "", e.get("a") or "")
@@ -462,6 +466,8 @@ def collect(log=print) -> tuple[list[Item], dict[str, str]]:
         try:
             got = fn(); items += got
             status[label] = f"completed ({len(got)} entries)"
+            if fn is scheduled_tasks and TASK_SOURCE["used"]:
+                status[label] += f" via {TASK_SOURCE['used']}"
         except Exception as e:
             status[label] = f"failed: {type(e).__name__}: {str(e)[:100]}"
         log(f"  {label}: {status[label]}")

@@ -47,8 +47,18 @@ class WindowsSweep(unittest.TestCase):
         for name in ("Run/RunOnce keys", "startup folders", "scheduled tasks", "services & drivers"):
             with self.subTest(collector=name):
                 self.assertTrue(status[name].startswith("completed"), status[name])
+        self.assertIn("Get-ScheduledTask", status["scheduled tasks"])   # not the English-only fallback
         self.assertTrue(any(i.source == "service/driver" for i in items))
         self.assertTrue(any(i.source == "scheduled task" for i in items))
+
+    def test_powershell_works_even_with_a_pwsh_module_path(self):
+        """Regression (found by CI): PowerShell 7's PSModulePath broke powershell.exe's own modules."""
+        from unittest import mock
+        from sentinel import trust
+        bad = os.pathsep.join([r"C:\Program Files\PowerShell\7\Modules", os.environ.get("PSModulePath", "")])
+        with mock.patch.dict(os.environ, {"PSModulePath": bad}):
+            r = trust.evaluate(SYS32 / "cmd.exe", b"", False, True)
+        self.assertEqual(r.level, trust.TRUSTED_SIGNER, r.detail)
 
     def test_svchost_services_resolve_their_dll(self):
         from sentinel import sweep

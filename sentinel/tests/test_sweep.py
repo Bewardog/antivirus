@@ -109,7 +109,9 @@ class SweepRun(Base):
                  sweep._item("Run key HKCU", "gone", r"C:\definitely\missing\file.exe"),
                  sweep._item("Run key HKCU", "remote", "mshta https://example.invalid/a.hta"),
                  sweep.Item("Run key HKCU", "real", str(real), real, [sweep.Target("executable", real)])]
-        with mock.patch.object(pathlib.Path, "exists", lambda p: str(p) == str(real)):
+        # keep the temp folder from counting as an auto-start location on Windows (found by CI)
+        with mock.patch.object(pathlib.Path, "exists", lambda p: str(p) == str(real)), \
+             mock.patch.object(sweep, "user_writable_location", return_value=None):
             rep = self.run_sweep(items)
         by = {e.sources[0][1]: e for e in rep.entries if e.target.kind != "executable" or e.sources[0][1] in ("gone", "real")}
         self.assertEqual(by["inline"].verdict.verdict, "SUSPICIOUS")       # PS_Download_Execute_Hidden on the text

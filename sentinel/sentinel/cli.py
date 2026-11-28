@@ -391,25 +391,40 @@ def cmd_benchmark(a):
     from .model import wilson
     s = Scanner(HOME, pathlib.Path(a.model_dir) if a.model_dir else None, quiet_rules=True)
     flagged = {"CONFIRMED_MALWARE", "USER_BLOCKED", "LIKELY_MALICIOUS", "SUSPICIOUS"}
-    out = {"engines": s.engine_health(), "classes": {}}
+    weak = {"INCONCLUSIVE", "POSSIBLE_FALSE_POSITIVE"}          # alerts users may still have to look at
+    not_analysed = {"SKIPPED", "ERROR"}
+    out = {"engines": s.engine_health(), "classes": {},
+           "note": "95% intervals assume independent files; files from the same package are not fully "
+                   "independent, so treat the intervals as optimistic."}
     for label, d in (("benign", a.benign), ("malicious", a.malicious)):
         if not d:
             continue
-        counts, rules, n = {}, {}, 0
+        counts, rules, n, partial = {}, {}, 0, 0
         for f in _iter_files([d], a.exe_only):
             v = s.scan_path(f)
             n += 1
             counts[v.verdict] = counts.get(v.verdict, 0) + 1
+            partial += v.completeness == "partial"
             for fd in v.findings:
                 if fd["source"] == "yara":
-                    name = fd["description"].split()[1]
+                    name = fd.get("ref") or fd["description"].split()[1]
                     rules[name] = rules.get(name, 0) + 1
         k = sum(c for vv, c in counts.items() if vv in flagged)
-        lo, hi = wilson(k, n)
+        w = sum(c for vv, c in counts.items() if vv in weak)
+        na = sum(c for vv, c in counts.items() if vv in not_analysed)
+        analysed = n - na
+        lo, hi = wilson(k, analysed)
+        wlo, whi = wilson(w, analysed)
         key = "flagged (false positives)" if label == "benign" else "flagged (detections)"
-        out["classes"][label] = {"files": n, "verdicts": counts, key: k, "rate": k / n if n else 0,
-                                 "rate_95ci": [lo, hi], "rule_hits": rules}
-        print(f"{label}: {n} files, {key}: {k} = {k / max(n, 1):.3%} (95% CI {lo:.3%}-{hi:.3%})")
+        out["classes"][label] = {"files": n, "analysed": analysed, "not_analysed (skipped/error)": na,
+                                 "partial_coverage": partial, "verdicts": counts,
+                                 key: k, "rate": k / analysed if analysed else 0, "rate_95ci": [lo, hi],
+                                 "weak alerts (inconclusive / possible FP)": w, "weak_rate_95ci": [wlo, whi],
+                                 "rule_hits": rules}
+        print(f"{label}: {n} files ({na} not analysed), {key} [SUSPICIOUS or worse]: {k} = "
+              f"{k / max(analysed, 1):.3%} (95% CI {lo:.3%}-{hi:.3%})")
+        print(f"  weak alerts [INCONCLUSIVE / POSSIBLE FALSE POSITIVE]: {w} = {w / max(analysed, 1):.3%} "
+              f"(95% CI {wlo:.3%}-{whi:.3%});  partial coverage: {partial}")
         print(f"  verdicts: {counts}")
         if rules:
             print(f"  rule hits: {rules}")

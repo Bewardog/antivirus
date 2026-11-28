@@ -2,7 +2,7 @@
  "files": {
   "sentinel/__init__.py": "bdb451c9eb4f0d86d597505ba3da12f0f79bcac9f27c7c4610eecf9ada4bd30b",
   "sentinel/allowlist.py": "291e17737fb33cdadad14409dccd5bf18c9694c3a5ac33eea2032781b2573680",
-  "sentinel/cli.py": "4d97f33f3b9f1bc4b195102ef8500178f061a560d1e55f2ac94d6c06c0b8773e",
+  "sentinel/cli.py": "111587e8777a366ffaa13d24c92522639cf7f71392d09762b17ac1c544cab453",
   "sentinel/cloud.py": "d514882a5e32cc311efafeaf35d79bec619d1784d8dd65fe603d322b920cd8d6",
   "sentinel/features.py": "f391551a3e96aac77fca02781a4281e0ed9db28913649da8cd6021346be38009",
   "sentinel/gui.py": "4777514dc13074c306961c78485035e82cdf876490473dcd9e79270d5fec0a3c",

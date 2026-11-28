@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.5.1 (combined ChatGPT + Gemini review of 0.5; posted under issues #1-#15 and PR #16)
+Targeted fixes, no redesign. Data safety first.
+
+- **Quarantine (#3):** recovery only discards a copy when the identical bytes are confirmed at the
+  original path (otherwise both are kept and marked *needs review*); a failed final metadata write is
+  recovered later instead of raising; restore writes a verified temporary file and publishes it with a
+  no-overwrite rename/link (never `os.replace`), and is undone or finished if interrupted; Windows
+  reparse points: links/junctions/mounts refused by the name-surrogate bit, OneDrive, compressed and
+  deduplicated files allowed, unknown or unreadable types refused; quarantine folder restricted with
+  icacls (checked, not assumed); an OS file lock serialises operations; clean errors for missing files.
+- **Allowlist (#4):** records each accepted finding and the strength; new or stronger evidence is shown
+  again; strong/confirmed never hidden; LIKELY MALICIOUS can't be allowlisted; findings stay visible;
+  removal revokes both the JSON and legacy entries; atomic writes; test-file wording.
+- **Imported rules (#5):** never CONFIRMED on their own; one shared group; medium/high need a recorded
+  test report; malformed registry entries fail closed and are reported.
+- **Identity and VirusTotal (#2, #12):** identity comes from the same open handle as the scanned bytes;
+  bytes passed with an unrelated path never get that file's signature; VirusTotal counts only with this
+  file's exact hash; not found / no detections / error / ignored are distinct; response size bounded.
+- **Coverage and severity (#8):** typed status codes decide completeness ("no rules loaded" now counts);
+  severity is the highest known one, with a flag for unknown types.
+- **Sweep (#6, #8):** every process instance is examined; PowerShell scripts without `-File` are scanned;
+  one broken startup shortcut no longer stops the collector; access errors, task fallbacks and
+  non-English `schtasks` are reported; collectors with problems are *partial* and keep their entries.
+- **AI (#9):** fixed-template evidence only (no imported rule text, section names or extensions);
+  scanner findings shown verbatim, model text labelled as interpretation; per-verdict allowed actions in
+  the schema; "unknown" likelihood; extra fields and cut-off replies rejected; input/output/HTTP budgets;
+  temperature 0.1 default, optional seed; explanations flagged out of date when the result changes.
+- **Engineering (#7, #11-#15):** off-Windows signature errors no longer all count as "invalid"; Windows
+  system tools started by absolute System32 path; Python 3.12+ everywhere (Start.bat picks 3.14/3.13/3.12
+  and refuses older); Start.bat checks scikit-learn; GUI task status fixed; CLI usage errors; bounded
+  `extract`; clear refusal when a family split leaves a partition one-sided; self-exclusion narrowed to
+  hash-verified manifest files; deterministic GUI cancel test; temporary folders cleaned up.
+- **Benchmark:** re-run on 0.5.1 with weak alerts and not-analysed files counted separately
+  (18,323 files: 0 flagged, 0 weak alerts); independence caveat documented.
+- **Deferred to 0.6 (agreed):** ML training and ML/heuristic independence, grouped dataset balancing,
+  EMBER2024 investigation, a fuller imported-rule validation framework, real-malware benchmarks in an
+  isolated lab.
+
 ## 0.5 (pull request "Sentinel 0.5"; issues #1-#15)
 Addresses the 13 issues from ChatGPT's source audit of 0.4 and Gemini's findings filed as #14/#15.
 Each change is a separate commit referencing its issue.
